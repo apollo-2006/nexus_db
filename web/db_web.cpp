@@ -121,27 +121,30 @@ EMSCRIPTEN_KEEPALIVE void bench_run(int writes, int reads) {
         keys.push_back("user_" + std::to_string(i));
         values.push_back("{\"name\": \"User" + std::to_string(i) + "\", \"tier\": \"premium\"}");
     }
-    NexusDB b(dir, page_options(64 * 1024));
-    auto t0 = Clock::now();
-    for (int i = 0; i < writes; i++) b.put(keys[i], values[i]);
-    bench_results[0] = us(t0) / 1000.0;
-    bench_results[1] = static_cast<double>(b.sstable_count());
+    {
+        // Scoped so the database closes, and flushes, before its directory goes.
+        NexusDB b(dir, page_options(64 * 1024));
+        auto t0 = Clock::now();
+        for (int i = 0; i < writes; i++) b.put(keys[i], values[i]);
+        bench_results[0] = us(t0) / 1000.0;
+        bench_results[1] = static_cast<double>(b.sstable_count());
 
-    std::mt19937 rng(42);
-    std::uniform_int_distribution<int> any(0, writes - 1);
-    // Timed as a batch: browsers coarsen their clock, so a single memtable read
-    // measures as zero. Keys are chosen before the timer starts.
-    const auto mean_us = [&](auto next_key) {
-        std::vector<std::string> batch;
-        for (int i = 0; i < reads; i++) batch.push_back(next_key());
-        auto r0 = Clock::now();
-        for (const auto& k : batch) b.get(k);
-        return us(r0) / reads;
-    };
-    bench_results[2] = mean_us([&] { return keys[writes - 1 - (rng() % 100)]; });
-    bench_results[3] = mean_us([&] { return keys[any(rng)]; });
-    bench_results[4] = mean_us([&] { return keys[0]; });
-    bench_results[5] = mean_us([&] { return std::string("nope_") + std::to_string(rng()); });
+        std::mt19937 rng(42);
+        std::uniform_int_distribution<int> any(0, writes - 1);
+        // Timed as a batch: browsers coarsen their clock, so a single memtable read
+        // measures as zero. Keys are chosen before the timer starts.
+        const auto mean_us = [&](auto next_key) {
+            std::vector<std::string> batch;
+            for (int i = 0; i < reads; i++) batch.push_back(next_key());
+            auto r0 = Clock::now();
+            for (const auto& k : batch) b.get(k);
+            return us(r0) / reads;
+        };
+        bench_results[2] = mean_us([&] { return keys[writes - 1 - (rng() % 100)]; });
+        bench_results[3] = mean_us([&] { return keys[any(rng)]; });
+        bench_results[4] = mean_us([&] { return keys[0]; });
+        bench_results[5] = mean_us([&] { return std::string("nope_") + std::to_string(rng()); });
+    }
     std::filesystem::remove_all(dir);
 }
 EMSCRIPTEN_KEEPALIVE double bench_result(int i) { return bench_results[i]; }

@@ -83,6 +83,8 @@ dist/
 /nexus_db
 obj/
 test_db_data/
+bench_db_data/
+bench_db_data_sync/
 dashboard_data/
 *.sst
 *.wal

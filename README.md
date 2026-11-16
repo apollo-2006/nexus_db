@@ -63,29 +63,41 @@ insertion and point lookup, and it stays sorted without any of the rebalancing a
 tree needs. Sorted order is what makes the eventual flush a single sequential write.
 
 **Write-Ahead Log**: Every write is appended to `wal_N.log` before it touches the
-MemTable, so the log records the intent before memory records the effect. `flush()` after
-each append pushes the bytes to the OS, which survives a process crash. It is *not* an
-`fsync`, so a power cut can still lose the tail of the log. Logs are numbered, one per
-memtable, and a log is deleted only once the file holding its records is named by the
-manifest.
+MemTable, so the log records the intent before memory records the effect. Each record is
+framed as `[crc][length][record]` and goes down in one `write` call. By default that
+leaves it in the kernel's page cache, which survives the process crashing but not a power
+cut. With `Options::sync_writes` the append is followed by `fdatasync` and `put` returns
+only once the device has it. Logs are numbered, one per memtable, and a log is deleted
+only once the file holding its records is synced and named by a synced manifest.
 
 **Recovery**: Opening a database replays every log it finds, oldest first, into a fresh
 MemTable, so a crash between flushes loses nothing that reached one. A crash in the middle of an append
-leaves a partial record at the end of the file; replay stops at the last complete record
-and truncates the rest, because a torn tail left in place would sit in front of every
-record appended after it, where the next replay could never reach them. Lengths are
-bounded by the bytes actually left in the file, so a corrupt length is never allocated.
+leaves a partial record at the end of the file; replay stops at the first record that is
+short or fails its checksum and truncates the rest, because a torn tail left in place
+would sit in front of every record appended after it, where the next replay could never
+reach them. Lengths are bounded by the bytes actually left in the file, so a corrupt
+length is never allocated.
 
 **SSTables**: A full MemTable is handed to a worker thread, which writes it to an
 immutable `data_N.sst` in one sequential pass while the writer carries on against a fresh
 one. Each file carries what a reader needs to avoid it:
 
 ```
-magic "NXSSTBL", version, count, tombstones, offsets      48 byte header
+magic "NXSSTBL", version, count, tombstones, offsets, crc    60 byte header
 records    [flags][klen][key][vlen][value], sorted by key
-index      every 16th record, plus the first and last: [key][offset]
+index      every 16th record, plus the first and last: [key][offset][crc of its block]
 bloom      10 bits per key, 7 probes
+crc        over the index and the filter
 ```
+
+**Checksums**: Everything on disk carries a CRC-32C: each log record, each block of an
+SSTable (the records between one index entry and the next), its header, its index and
+filter, and the manifest. A read checks the one block it needs before believing a byte of
+it. A block that fails is an error, `Corruption`, and never a miss: a miss would send the
+search on into older files, which would answer with a value that was overwritten or
+deleted long ago. A damaged file or manifest stops the open, and a compaction that meets
+a damaged input stops and leaves every file where it was, because a merge deletes its
+inputs once it has written what it read.
 
 **Levels**: Level 0 holds whatever a flush produced, so its files overlap in key range and
 a read has to consult all of them, newest first. Every level below is disjoint and sorted,
@@ -101,7 +113,8 @@ on its own, since otherwise a delete can sit above its value indefinitely while 
 level is within budget.
 
 **Manifest**: `MANIFEST` names every live file and its level. Each update writes
-`MANIFEST.tmp` and renames it, so it lands whole or not at all. A crash during a compaction
+`MANIFEST.tmp`, syncs it, renames it and syncs the directory, so it lands whole or not at
+all, power cut included. A crash during a compaction
 leaves outputs the manifest does not name and inputs that it does; the next open removes
 the first and reads the second. Files are retired by reference count rather than unlinked,
 so a compaction cannot delete a file a read is about to open.
@@ -125,16 +138,18 @@ Where this departs from a real storage engine:
   record of written keys to fake a key browser, because the engine cannot enumerate. The
   files are sorted and indexed, so the merging iterator this needs is the next thing to
   build.
-* **The log is flushed, not `fsync`ed.** A process crash loses nothing; a power cut can
-  lose the tail of the log. Real durability means paying for the sync, and the write path
-  would want group commit before it does.
+* **No group commit.** `sync_writes` pays one `fdatasync` per `put`, about 0.6 ms here,
+  under the exclusive lock. A real engine batches the writers that arrive during one sync
+  into the next, so a hundred of them share one trip to the device.
+* **Damage is detected, not repaired.** A file that fails its checksum stops the open or
+  the read that touched it. There is no tool to salvage the blocks that are still good.
 * **Compaction reads whole files into memory.** A few megabytes at these file sizes. An
   engine holding terabytes would stream its inputs through a heap instead.
 * **Writes serialise.** Readers no longer wait for each other or for a read that has gone
   to disk, but every `put` still takes the exclusive lock, and one worker does all the
   flushing and compacting.
-* **No block cache and no checksums.** Reads go through the page cache, and a bit flipped
-  on disk is returned as data rather than detected.
+* **No block cache.** Every read opens the file and reads its block through the page
+  cache, then checksums it again.
 
 ## Tests
 
@@ -148,6 +163,12 @@ itself, and the recovery paths. The crash tests fork a child that writes and the
 `_exit()`s, skipping every destructor, so the parent can only read back what the log
 preserved: unflushed puts and deletes, a crash after several flushes, a torn final record,
 writes appended after a torn tail, and a log that starts with a garbage length.
+
+The corruption tests flip one byte in a file and check what happens next: a read that
+lands in the damaged block is refused while the block beside it still reads, a damaged
+index or manifest stops the open with every file left on disk, a log record with a flipped
+value is not replayed, and a compaction that meets a damaged input stops without deleting
+anything.
 
 The rest are about the tree: a value that happens to equal the old `@@TOMBSTONE@@` marker
 is still a value, compaction merges flushes into fewer files and moves them off level 0,
@@ -185,21 +206,21 @@ reads. Numbers below are 1,000,000 writes and 200 reads per kind, Ryzen 9 5900XT
 
 | | |
 |---|---|
-| 1M writes | **5.55 s**, ~180k ops/s, then 229 ms to settle |
-| tree | 30 SSTables over 3 levels, 63.0 MB |
-| bytes written | 63.0 MB flushed + 145.5 MB compacted for 51.8 MB of keys and values, **4.0x** |
-| read, key still in the memtable | p50 **0.5 µs**, p99 1.9 µs |
-| read, random existing key | p50 **12.6 µs**, p99 20.6 µs |
-| read, oldest key | p50 **5.3 µs** |
+| 1M writes | **1.10 s**, ~906k ops/s, then 31 ms to settle |
+| tree | 30 SSTables over 3 levels, 63.2 MB |
+| bytes written | 63.2 MB flushed + 146.1 MB compacted for 51.8 MB of keys and values, **4.0x** |
+| read, key still in the memtable | p50 **0.5 µs**, p99 2.5 µs |
+| read, random existing key | p50 **6.5 µs**, p99 10.9 µs |
+| read, oldest key | p50 **4.8 µs** |
 | read, missing key, sorts outside every file | p50 **0.1 µs** |
-| read, missing key, sorts inside the data | p50 **0.2 µs**, p99 0.8 µs |
+| read, missing key, sorts inside the data | p50 **0.3 µs**, p99 0.7 µs |
 
 Reads scale with threads, because a read holds the lock only while it looks at the
 memtables and takes references to the files it will search:
 
 | threads | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| random existing keys | 82k/s | 174k/s | 338k/s | 662k/s |
+| random existing keys | 177k/s | 376k/s | 726k/s | 1356k/s |
 
 ### What each piece bought
 
@@ -234,3 +255,23 @@ tree makes, and the benchmark prints the amplification so it stays visible.
 |---|---|---|---|---|
 | before | 97k/s | 92k/s | 89k/s | 86k/s |
 | after | 93k/s | 180k/s | 364k/s | 682k/s |
+
+**Checksums and fsync.** Adding a checksum to every block made reads faster, which is not
+what a checksum is for. A block is now read with one call and parsed from memory, where
+the old reader pulled each length and key through a file stream one field at a time, and
+that saving is larger than the cost of the CRC. Compaction reads the same way, so the
+worker keeps up with the writer for longer. 1,000,000 writes on tmpfs:
+
+| | before | after |
+|---|---|---|
+| writes | 305k ops/s | 906k ops/s |
+| random existing key, mean | 13.5 µs | 6.8 µs |
+| reads, 1 thread | 87k/s | 177k/s |
+| reads, 8 threads | 673k/s | 1356k/s |
+
+tmpfs has no device to wait for, so that is the CPU side only. On an NVMe drive (btrfs),
+where every SSTable and manifest is now synced before the log that covered it is deleted,
+200,000 writes run at 323k ops/s before and 320k ops/s after: the syncs spend what the
+parsing saved. With `sync_writes` on, each `put` waits for its own `fdatasync`: p50
+619 µs, p99 about 950 µs, roughly 1,600 writes a second. That gap is what group commit
+exists to close.

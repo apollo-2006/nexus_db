@@ -44,6 +44,11 @@ public:
         // Flush and compact on a worker thread. Tests turn it off so that a
         // write returns with the work already done.
         bool background = true;
+        // fsync the log before a write returns. Off, a write is in the kernel's
+        // page cache when put() returns: it survives this process crashing, but
+        // a power cut can lose the last few seconds of them. On, it survives
+        // both, and every write waits for the device.
+        bool sync_writes = false;
     };
 
     static constexpr size_t DEFAULT_MEMTABLE_LIMIT = 1024 * 1024;
@@ -56,6 +61,8 @@ public:
     NexusDB& operator=(const NexusDB&) = delete;
 
     void put(const std::string& key, const std::string& value);
+    // Throws Corruption if a block the search has to read fails its checksum,
+    // rather than answering from whatever older file happens to be below it.
     std::optional<std::string> get(const std::string& key);
     void remove(const std::string& key);
 
@@ -98,6 +105,10 @@ public:
         std::string min_key, max_key;
     };
     std::vector<FileInfo> files();
+
+    // Why compaction stopped, if it has: the checksum failure it met in one of
+    // its inputs. Empty while everything is healthy.
+    std::string background_error();
 
     // Blocks until the worker has nothing left to do. For tests, the benchmark
     // and the demo, which want to look at a settled tree.
@@ -161,6 +172,7 @@ private:
     bool shutdown_ = false;
     bool worker_idle_ = true;
 
+    std::string background_error_;
     size_t replayed_records_ = 0;
     std::atomic<size_t> flushes_{0};
     std::atomic<size_t> compactions_{0};

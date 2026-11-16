@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 
+#include "../include/crc32c.hpp"
+#include "../include/durable.hpp"
 #include "../include/encoding.hpp"
 
 namespace fs = std::filesystem;
@@ -19,8 +21,18 @@ namespace {
 // not: the outputs of a half-finished merge are on disk but not listed, so the
 // next open deletes them and reads the inputs, which are still listed. Writing a
 // fresh copy and renaming it over the old one makes each update atomic.
+//
+//     magic "NXMANIF", version u8, next_seq u64, count u32,
+//     count * [level u32][seq u64], crc u32 over everything before it
+//
+// Version 1 is the same without the checksum, and is still read.
 constexpr char MANIFEST_MAGIC[7] = {'N', 'X', 'M', 'A', 'N', 'I', 'F'};
-constexpr uint8_t MANIFEST_VERSION = 1;
+constexpr uint8_t MANIFEST_VERSION = 2;
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
 
 // Whether two key ranges touch. Compaction rewrites everything a merge could
 // change, which is every file one level down that overlaps its inputs.
@@ -60,7 +72,7 @@ void NexusDB::open(const std::string& directory) {
     // Everything written since the last flush is in a log and nowhere else, so
     // this is what makes a crash lose nothing that reached one.
     replayed_records_ = replay_wals();
-    wal_ = std::make_unique<WriteAheadLog>(wal_path(wal_seq_));
+    wal_ = std::make_unique<WriteAheadLog>(wal_path(wal_seq_), options_.sync_writes);
 
     if (replayed_records_ > 0) {
         std::cout << "[NexusDB] Replayed " << replayed_records_ << " WAL record(s)\n";
@@ -97,31 +109,53 @@ void NexusDB::load_manifest() {
     const std::string path = db_dir_ + "/MANIFEST";
     std::vector<std::pair<int, uint64_t>> listed;  // level, seq
 
-    std::ifstream in(path, std::ios::binary);
-    if (in.is_open()) {
-        char magic[sizeof(MANIFEST_MAGIC)];
-        uint8_t version = 0;
-        uint32_t count = 0;
-        if (in.read(magic, sizeof(magic)) && std::memcmp(magic, MANIFEST_MAGIC, sizeof(magic)) == 0 &&
-            get_u8(in, version) && version == MANIFEST_VERSION && get_u64(in, next_seq_) && get_u32(in, count)) {
-            for (uint32_t i = 0; i < count; i++) {
-                uint32_t level;
-                uint64_t seq;
-                if (!get_u32(in, level) || !get_u64(in, seq)) break;
-                listed.emplace_back(static_cast<int>(level), seq);
-            }
-        } else {
-            std::cerr << "[NexusDB] MANIFEST is unreadable; falling back to the files on disk\n";
+    if (fs::exists(path)) {
+        // A manifest that exists but cannot be trusted stops the open. Carrying
+        // on would mean guessing which files belong to the tree, and the guess
+        // this engine used to make was that none did: every SSTable was then
+        // taken for the leftovers of an unfinished write and deleted.
+        const auto refuse = [&](const char* why) {
+            return Corruption(path + " " + why + "; refusing to open rather than guess which files are live");
+        };
+
+        const std::string bytes = read_file(path);
+        const size_t head = sizeof(MANIFEST_MAGIC) + 1;
+        if (bytes.size() < head || std::memcmp(bytes.data(), MANIFEST_MAGIC, sizeof(MANIFEST_MAGIC)) != 0) {
+            throw refuse("is not a manifest");
         }
-        in.close();
+        const uint8_t version = static_cast<uint8_t>(bytes[sizeof(MANIFEST_MAGIC)]);
+        if (version != 1 && version != MANIFEST_VERSION) throw refuse("is from a version this build cannot read");
+
+        size_t body_end = bytes.size();
+        if (version >= 2) {
+            if (bytes.size() < head + 4) throw refuse("is truncated");
+            body_end -= 4;
+            ByteReader tail(bytes.data() + body_end, 4);
+            uint32_t crc = 0;
+            tail.u32(crc);
+            if (crc != crc32c(bytes.data(), body_end)) throw refuse("fails its checksum");
+        }
+
+        ByteReader in(bytes.data() + head, body_end - head);
+        uint32_t count = 0;
+        if (!in.u64(next_seq_) || !in.u32(count)) throw refuse("is truncated");
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t level;
+            uint64_t seq;
+            if (!in.u32(level) || !in.u64(seq)) throw refuse("is truncated");
+            listed.emplace_back(static_cast<int>(level), seq);
+        }
     }
 
     std::vector<uint64_t> adopted;
     for (const auto& [level, seq] : listed) {
         SSTableReader reader(sst_path(seq));
         if (!reader.ok()) {
-            std::cerr << "[NexusDB] MANIFEST lists " << sst_path(seq) << ", which cannot be read\n";
-            continue;
+            // The file is part of the tree and something is wrong with it.
+            // Skipping it would open a database with a hole in it, and older
+            // versions of its keys would show through from the levels below.
+            throw Corruption("MANIFEST lists " + sst_path(seq) +
+                             ", which is missing, damaged, or from a version this build cannot read");
         }
         const int lvl = std::min(level, static_cast<int>(levels_.size()) - 1);
         levels_[lvl].push_back(std::make_shared<SSTableFile>(std::move(reader), lvl, seq));
@@ -210,32 +244,51 @@ size_t NexusDB::replay_wals() {
     size_t records = 0;
     for (uint64_t seq : seqs) {
         const std::string path = wal_path(seq);
-        std::ifstream in(path, std::ios::binary);
-        if (!in.is_open()) continue;
+        const std::string bytes = read_file(path);
 
-        in.seekg(0, std::ios::end);
-        const uint64_t file_size = static_cast<uint64_t>(in.tellg());
-        in.seekg(0, std::ios::beg);
-
-        std::streamoff good_end = 0;
-        for (;;) {
-            uint8_t flags;
-            if (!get_u8(in, flags)) break;
-            std::string key, value;
-            if (!get_bytes(in, key, file_size - static_cast<uint64_t>(in.tellg()))) break;
-            if (!get_bytes(in, value, file_size - static_cast<uint64_t>(in.tellg()))) break;
-
-            active_->put(key, value, (flags & RECORD_TOMBSTONE) != 0);
-            good_end = in.tellg();
+        size_t good_end = 0;
+        const auto apply = [&](const Record& r) {
+            active_->put(r.key, r.value, r.tombstone);
             records++;
-        }
-        in.close();
+        };
 
-        // A crash during an append leaves a partial record. Cut it off, or every
-        // record appended after this open would sit behind it, where replay stops.
-        if (good_end < static_cast<std::streamoff>(file_size)) {
-            std::cout << "[NexusDB] Truncating " << (static_cast<std::streamoff>(file_size) - good_end)
-                      << " byte(s) of torn WAL tail\n";
+        const bool framed = bytes.size() >= wal::HEADER_BYTES &&
+                            std::memcmp(bytes.data(), wal::MAGIC, sizeof(wal::MAGIC)) == 0 &&
+                            static_cast<uint8_t>(bytes[sizeof(wal::MAGIC)]) == wal::VERSION;
+        if (framed) {
+            ByteReader in(bytes.data() + wal::HEADER_BYTES, bytes.size() - wal::HEADER_BYTES);
+            good_end = wal::HEADER_BYTES;
+            for (;;) {
+                uint32_t crc, len;
+                std::string_view payload;
+                if (!in.u32(crc) || !in.u32(len) || !in.raw(len, payload)) break;
+                // Replay stops at the first record that is not what was written,
+                // whether the crash cut it short or the disk changed it. Nothing
+                // after it can be trusted to be in order, so nothing after it is
+                // applied.
+                if (crc32c(payload.data(), payload.size()) != crc) break;
+                ByteReader body(payload.data(), payload.size());
+                Record r;
+                if (!read_record(body, r) || body.left() != 0) break;
+                apply(r);
+                good_end = bytes.size() - in.left();
+            }
+        } else {
+            // A log from before records were framed: no header, no checksums.
+            ByteReader in(bytes);
+            for (;;) {
+                Record r;
+                if (!read_record(in, r)) break;
+                apply(r);
+                good_end = bytes.size() - in.left();
+            }
+        }
+
+        // A crash during an append leaves a partial record. Cut it off, so the
+        // log on disk is exactly the records that were replayed.
+        if (good_end < bytes.size()) {
+            std::cout << "[NexusDB] Dropping " << (bytes.size() - good_end) << " byte(s) from the end of "
+                      << fs::path(path).filename().string() << " that are not whole, checksummed records\n";
             fs::resize_file(path, static_cast<std::uintmax_t>(good_end));
         }
         wal_seq_ = std::max(wal_seq_, seq + 1);
@@ -249,35 +302,47 @@ size_t NexusDB::replay_wals() {
 void NexusDB::write_manifest_locked() {
     const std::string path = db_dir_ + "/MANIFEST";
     const std::string tmp = path + ".tmp";
+    std::string bytes(MANIFEST_MAGIC, sizeof(MANIFEST_MAGIC));
+    append_u8(bytes, MANIFEST_VERSION);
+    append_u64(bytes, next_seq_);
+
+    uint32_t count = 0;
+    for (const auto& level : levels_) count += static_cast<uint32_t>(level.size());
+    append_u32(bytes, count);
+
+    for (size_t level = 0; level < levels_.size(); level++) {
+        for (const auto& file : levels_[level]) {
+            append_u32(bytes, static_cast<uint32_t>(level));
+            append_u64(bytes, file->seq);
+        }
+    }
+    append_u32(bytes, crc32c(bytes));
+
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            std::cerr << "[NexusDB] Cannot write " << tmp << "\n";
-            return;
-        }
-        out.write(MANIFEST_MAGIC, sizeof(MANIFEST_MAGIC));
-        put_u8(out, MANIFEST_VERSION);
-        put_u64(out, next_seq_);
-
-        uint32_t count = 0;
-        for (const auto& level : levels_) count += static_cast<uint32_t>(level.size());
-        put_u32(out, count);
-
-        for (size_t level = 0; level < levels_.size(); level++) {
-            for (const auto& file : levels_[level]) {
-                put_u32(out, static_cast<uint32_t>(level));
-                put_u64(out, file->seq);
-            }
-        }
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         out.close();
         if (!out) {
             std::cerr << "[NexusDB] Cannot write " << tmp << "\n";
             return;
         }
     }
+
+    // The order is what makes this safe across a power cut: the new copy is on
+    // the device before the rename puts it in place, and the rename is on the
+    // device before anything acts on it. A rename of a file that was never
+    // synced is how a manifest comes back zero bytes long.
+    if (!sync_file(tmp)) {
+        std::cerr << "[NexusDB] Cannot sync " << tmp << "\n";
+        return;
+    }
     std::error_code ec;
     fs::rename(tmp, path, ec);
-    if (ec) std::cerr << "[NexusDB] Cannot install " << path << ": " << ec.message() << "\n";
+    if (ec) {
+        std::cerr << "[NexusDB] Cannot install " << path << ": " << ec.message() << "\n";
+        return;
+    }
+    sync_parent_dir(path);
 }
 
 std::string NexusDB::wal_path(uint64_t seq) const {
@@ -324,7 +389,7 @@ void NexusDB::rotate_memtable_locked(std::unique_lock<std::shared_mutex>& lock) 
     // Writes from here on go to a new log, so the old one can be deleted whole
     // once its records are in a file.
     wal_seq_++;
-    wal_ = std::make_unique<WriteAheadLog>(wal_path(wal_seq_));
+    wal_ = std::make_unique<WriteAheadLog>(wal_path(wal_seq_), options_.sync_writes);
 
     if (options_.background) {
         work_cv_.notify_all();
@@ -525,6 +590,7 @@ bool NexusDB::level_wants_compaction_locked(int level) const {
 }
 
 bool NexusDB::compaction_needed_locked() const {
+    if (!background_error_.empty()) return false;
     for (size_t level = 0; level + 1 < levels_.size(); level++)
         if (level_wants_compaction_locked(static_cast<int>(level))) return true;
     return false;
@@ -607,12 +673,17 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
     };
     std::vector<Source> readers;
     readers.reserve(sources.size());
-    for (const auto& file : sources) readers.push_back(Source{file->reader.read_all(), 0});
+    std::string damage;
+    try {
+        for (const auto& file : sources) readers.push_back(Source{file->reader.read_all(), 0});
+    } catch (const Corruption& e) {
+        damage = e.what();
+    }
 
     std::vector<std::pair<uint64_t, std::string>> written;
     std::vector<Record> buffer;
     uint64_t buffer_bytes = 0;
-    bool failed = false;
+    bool failed = !damage.empty();
 
     const auto emit = [&](bool force) {
         if (buffer.empty() || (!force && buffer_bytes < target_bytes)) return true;
@@ -628,7 +699,7 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
         return true;
     };
 
-    for (;;) {
+    while (!failed) {
         const std::string* lowest = nullptr;
         for (const auto& source : readers) {
             if (source.done()) continue;
@@ -669,6 +740,16 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
             (void)output_seq;
             std::error_code ec;
             fs::remove(path, ec);
+        }
+        if (!damage.empty()) {
+            // A merge writes its outputs from what it read and then deletes the
+            // inputs. Retrying would fail the same way, and merging what could be
+            // read would throw away the rest. So compaction stops here, with
+            // every file where it was, and reads and writes carry on.
+            background_error_ = damage;
+            std::cerr << "[NexusDB] Compaction stopped: " << damage << "\n";
+            idle_cv_.notify_all();
+            return;
         }
         work_cv_.wait_for(lock, std::chrono::milliseconds(100));
         return;
@@ -718,6 +799,11 @@ void NexusDB::wait_for_background() {
 }
 
 // ------------------------------------------------------------------ stats
+
+std::string NexusDB::background_error() {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return background_error_;
+}
 
 size_t NexusDB::sstable_count() {
     std::shared_lock<std::shared_mutex> lock(mu_);

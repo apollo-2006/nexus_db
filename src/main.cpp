@@ -148,5 +148,28 @@ int main(int argc, char** argv) {
                     threads < 10 ? " " : "", threads * per_thread / seconds);
     }
 
+    // The writes above return once the record is in the kernel's page cache.
+    // These return once it is on the device, so each one waits for an fsync.
+    {
+        const std::string sync_dir = "./bench_db_data_sync";
+        std::filesystem::remove_all(sync_dir);
+        NexusDB::Options options;
+        options.sync_writes = true;
+        const int sync_writes = std::min(num_writes, 2000);
+        std::vector<double> lat;
+        lat.reserve(sync_writes);
+        {
+            NexusDB durable(sync_dir, options);
+            for (int i = 0; i < sync_writes; i++) {
+                auto w0 = Clock::now();
+                durable.put(keys[i], values[i]);
+                lat.push_back(us_since(w0));
+            }
+        }
+        std::filesystem::remove_all(sync_dir);
+        std::printf("writes with sync_writes on (an fsync each):\n");
+        report("put", std::move(lat));
+    }
+
     return 0;
 }

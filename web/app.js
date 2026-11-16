@@ -27,9 +27,11 @@ function files() {
 }
 
 // Records are [flags][key_len][key][value_len][value], lengths little-endian
-// u32. A log starts at byte zero; an SSTable starts after its header and ends
-// where its index begins, with the Bloom filter after that.
-const SST_HEADER = 7 + 1 + 8 * 5 + 4 * 2;
+// u32. A log has a 6 byte header and frames each record as [crc][length]; an
+// SSTable starts after its header and ends where its index begins, with the
+// Bloom filter after that.
+const SST_HEADER = 7 + 1 + 8 * 5 + 4 * 2 + 4;
+const WAL_HEADER = 6;
 
 function decode(name, max = 400) {
   const bytes = M.FS.readFile(`${DIR}/${name}`);
@@ -38,7 +40,10 @@ function decode(name, max = 400) {
   const log = /^wal_/.test(name);
 
   let off = 0, end = bytes.length;
-  if (!log) {
+  if (log) {
+    if (bytes.length < WAL_HEADER) return { rows: [], count: 0, torn: bytes.length > 0 };
+    off = WAL_HEADER;
+  } else {
     if (bytes.length < SST_HEADER) return { rows: [], count: 0, torn: false };
     off = SST_HEADER;
     end = Number(view.getBigUint64(7 + 1 + 8 * 2, true));  // index_offset
@@ -46,14 +51,25 @@ function decode(name, max = 400) {
 
   const rows = [];
   let count = 0;
-  while (off + 5 <= end) {
-    const flags = view.getUint8(off); off += 1;
-    const kl = view.getUint32(off, true); off += 4;
-    if (off + kl + 4 > end) break;
-    const key = text.decode(bytes.subarray(off, off + kl)); off += kl;
-    const vl = view.getUint32(off, true); off += 4;
-    if (off + vl > end) break;
-    const value = text.decode(bytes.subarray(off, off + vl)); off += vl;
+  for (;;) {
+    let at = off;
+    if (log) {
+      // [crc u32][len u32] in front of each record. The engine checks the crc
+      // on replay; here the length is enough to find the record's end.
+      if (at + 8 > end) break;
+      const len = view.getUint32(at + 4, true);
+      at += 8;
+      if (at + len > end) break;
+    }
+    if (at + 5 > end) break;
+    const flags = view.getUint8(at); at += 1;
+    const kl = view.getUint32(at, true); at += 4;
+    if (at + kl + 4 > end) break;
+    const key = text.decode(bytes.subarray(at, at + kl)); at += kl;
+    const vl = view.getUint32(at, true); at += 4;
+    if (at + vl > end) break;
+    const value = text.decode(bytes.subarray(at, at + vl)); at += vl;
+    off = at;
     count++;
     if (rows.length < max) rows.push([key, value, (flags & 1) !== 0]);
   }

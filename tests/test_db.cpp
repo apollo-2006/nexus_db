@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "../include/bloom.hpp"
+#include "../include/crc32c.hpp"
 #include "../include/db.hpp"
 
 namespace fs = std::filesystem;
@@ -57,6 +58,34 @@ static uintmax_t sst_bytes(const std::string& dir) {
     for (const auto& e : fs::directory_iterator(dir))
         if (e.path().extension() == ".sst") total += e.file_size();
     return total;
+}
+
+// What a failing disk does: one byte comes back different from what was written.
+static void flip_byte(const fs::path& path, std::streamoff offset) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg(offset);
+    char c = 0;
+    f.get(c);
+    f.seekp(offset);
+    f.put(static_cast<char>(c ^ 0x40));
+}
+
+static std::vector<fs::path> sst_files(const std::string& dir) {
+    std::vector<fs::path> paths;
+    for (const auto& e : fs::directory_iterator(dir))
+        if (e.path().extension() == ".sst") paths.push_back(e.path());
+    std::sort(paths.begin(), paths.end());
+    return paths;
+}
+
+template <typename Fn>
+static bool throws_corruption(Fn&& fn) {
+    try {
+        fn();
+    } catch (const Corruption&) {
+        return true;
+    }
+    return false;
 }
 
 static void crash_after(const std::string& dir, int n, size_t limit) {
@@ -316,6 +345,119 @@ int main() {
         NexusDB db(dir);
         check(db.wal_records_replayed() == 0 && fs::file_size(dir + "/wal_0.log") == 0,
               "a corrupt length is not allocated; the log is truncated to its last good record");
+    }
+
+    {
+        // The standard check value for CRC-32C, so the checksums in these files
+        // are ones another implementation would agree with.
+        check(crc32c(std::string("123456789")) == 0xE3069283u, "crc32c matches the published check value");
+    }
+
+    {
+        auto dir = fresh("bad_block");
+        {
+            NexusDB db(dir);
+            for (int i = 0; i < 200; i++) db.put("k" + std::to_string(1000 + i), "v" + std::to_string(i));
+        }
+        const fs::path file = sst_files(dir).front();
+        std::string first, last;
+        {
+            SSTableReader reader(file.string());
+            first = reader.min_key();
+            last = reader.max_key();
+        }
+        flip_byte(file, static_cast<std::streamoff>(sst::HEADER_BYTES) + 12);  // inside the first record
+
+        NexusDB db(dir);
+        check(throws_corruption([&] { db.get(first); }),
+              "a read that lands in a damaged block is refused, not answered as a miss");
+        check(db.get(last) == std::optional<std::string>("v199"), "a block the damage did not touch still reads");
+        check(throws_corruption([&] { SSTableReader(file.string()).read_all(); }),
+              "reading the whole file reports the damage rather than returning part of it");
+    }
+
+    {
+        auto dir = fresh("bad_index");
+        {
+            NexusDB db(dir);
+            for (int i = 0; i < 200; i++) db.put("k" + std::to_string(i), "v" + std::to_string(i));
+        }
+        const fs::path file = sst_files(dir).front();
+        flip_byte(file, static_cast<std::streamoff>(fs::file_size(file)) - 8);  // in the Bloom filter
+        check(throws_corruption([&] { NexusDB db(dir); }),
+              "a file with a damaged index or filter stops the open instead of leaving a hole in the tree");
+        check(fs::exists(file), "and the damaged file is left on disk for whoever comes to repair it");
+    }
+
+    {
+        auto dir = fresh("bad_manifest");
+        {
+            NexusDB db(dir, 4096);
+            for (int i = 0; i < 500; i++) db.put("k" + std::to_string(i), "v" + std::to_string(i));
+        }
+        const auto before = sst_bytes(dir);
+        fs::resize_file(dir + "/MANIFEST", 0);  // what a rename without an fsync leaves after a power cut
+        check(throws_corruption([&] { NexusDB db(dir, 4096); }), "an empty manifest stops the open");
+        check(before > 0 && sst_bytes(dir) == before, "and no SSTable is deleted for being unlisted");
+    }
+
+    {
+        auto dir = fresh("bad_manifest_bit");
+        {
+            NexusDB db(dir, 4096);
+            for (int i = 0; i < 500; i++) db.put("k" + std::to_string(i), "v" + std::to_string(i));
+        }
+        flip_byte(dir + "/MANIFEST", 20);  // in the file list
+        check(throws_corruption([&] { NexusDB db(dir, 4096); }), "a manifest with one flipped bit fails its checksum");
+    }
+
+    {
+        auto dir = fresh("bad_wal");
+        crash_after(dir, 10, NexusDB::DEFAULT_MEMTABLE_LIMIT);
+        // Every record here is 8 bytes of framing and 13 of payload. This lands
+        // on the last byte of the value in the sixth one, k5.
+        flip_byte(wal_files(dir).back(), static_cast<std::streamoff>(wal::HEADER_BYTES) + 21 * 5 + 20);
+        NexusDB db(dir);
+        check(db.wal_records_replayed() == 5, "replay stops at a record whose checksum fails");
+        check(db.get("k4") == std::optional<std::string>("v4"), "everything before it is kept");
+        check(!db.get("k5").has_value(), "and the damaged value is not replayed as if it had been written");
+    }
+
+    {
+        auto dir = fresh("bad_compaction");
+        NexusDB::Options options;
+        options.background = false;
+        options.memtable_limit = 4096;
+        NexusDB db(dir, options);
+        int i = 0;
+        while (db.sstable_count() < 3) db.put("k" + std::to_string(i++), std::string(40, 'x'));
+        const auto files = sst_files(dir);
+        flip_byte(files.front(), static_cast<std::streamoff>(sst::HEADER_BYTES) + 12);
+
+        // The fourth flush asks for a compaction of level 0, which has to read
+        // the damaged file.
+        for (int n = 0; n < 2000; n++) db.put("k" + std::to_string(i++), std::string(40, 'x'));
+        check(!db.background_error().empty() && db.compaction_count() == 0,
+              "a compaction that meets a damaged input stops and says why");
+        bool kept = true;
+        for (const auto& file : files) kept &= fs::exists(file);
+        check(kept, "none of its inputs are deleted");
+        check(db.get("k" + std::to_string(i - 1)) == std::optional<std::string>(std::string(40, 'x')),
+              "and writes and reads carry on without it");
+    }
+
+    {
+        auto dir = fresh("sync");
+        NexusDB::Options options;
+        options.sync_writes = true;
+        {
+            NexusDB db(dir, options);
+            for (int i = 0; i < 20; i++) db.put("k" + std::to_string(i), "v" + std::to_string(i));
+            db.remove("k3");
+        }
+        NexusDB db(dir, options);
+        check(db.get("k19") == std::optional<std::string>("v19") && !db.get("k3").has_value(),
+              "writes with sync_writes on read back after a reopen");
     }
 
     // Every database above has been destroyed by now, so its final flush has run.
