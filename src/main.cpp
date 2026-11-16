@@ -11,7 +11,8 @@
 #include <vector>
 
 // Benchmark: sequential writes, then point reads against keys that live in the
-// memtable, keys that were flushed to SSTables, and keys that do not exist.
+// memtable, keys that were flushed to SSTables, and keys that do not exist, then
+// scans, then writes that wait for the device.
 //
 //   ./nexus_db [num_writes] [reads_per_kind]
 //
@@ -146,6 +147,35 @@ int main(int argc, char** argv) {
         const double seconds = us_since(start) / 1e6;
         std::printf("  %d thread%s %s%9.0f reads/s\n", threads, threads == 1 ? " " : "s",
                     threads < 10 ? " " : "", threads * per_thread / seconds);
+    }
+
+    // A scan merges the memtable with every level. A page is the shape a key
+    // browser asks for; the full scan is every key through the merge once.
+    std::printf("scans:\n");
+    {
+        std::vector<double> lat;
+        lat.reserve(reads_per_kind);
+        for (int i = 0; i < reads_per_kind; i++) {
+            const std::string& from = keys[any(rng)];
+            auto s0 = Clock::now();
+            auto page = db.scan(from, "", 100);
+            lat.push_back(us_since(s0));
+            if (page.empty() || page.front().first != from) {
+                std::cerr << "wrong scan from " << from << "\n";
+                std::exit(1);
+            }
+        }
+        report("100 keys from a key", std::move(lat));
+
+        auto s0 = Clock::now();
+        const auto all = db.scan("");
+        const double seconds = us_since(s0) / 1e6;
+        if (all.size() != static_cast<size_t>(num_writes)) {
+            std::cerr << "full scan returned " << all.size() << " keys\n";
+            std::exit(1);
+        }
+        std::printf("  every key              n=%-6zu in %.0f ms (%.1fM keys/s)\n", all.size(), seconds * 1000.0,
+                    all.size() / seconds / 1e6);
     }
 
     // The writes above return once the record is in the kernel's page cache.

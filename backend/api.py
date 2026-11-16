@@ -46,6 +46,10 @@ nexus_lib.db_put.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
 nexus_lib.db_get.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 nexus_lib.db_get.restype = ctypes.POINTER(ctypes.c_char)
 
+nexus_lib.db_scan.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
+                              ctypes.POINTER(ctypes.c_size_t)]
+nexus_lib.db_scan.restype = ctypes.POINTER(ctypes.c_char)
+
 nexus_lib.db_free_string.argtypes = [ctypes.POINTER(ctypes.c_char)]
 
 nexus_lib.db_destroy.argtypes = [ctypes.c_void_p]
@@ -61,8 +65,9 @@ metrics = {
     "total_reads": 0,
     "total_writes": 0,
     "start_time": time.time(),
-    # Stands in for a key browser, since the engine cannot iterate yet. A dict
-    # rather than a set: dicts keep insertion order, so "recent" means recent.
+    # Which keys were written most recently, which the engine has no order for:
+    # /api/scan walks keys in key order. A dict rather than a set, because dicts
+    # keep insertion order.
     "known_keys": {},
 }
 
@@ -94,6 +99,21 @@ def get_data(key: str):
     nexus_lib.db_free_string(res_ptr)
 
     return {"key": key, "value": value, "latency_us": round(latency_us, 2)}
+
+@app.get("/api/scan")
+def scan_data(start: str = "", end: str = "", limit: int = 50):
+    """Live keys with start <= key < end, in key order, straight from the engine."""
+    limit = max(1, min(limit, 1000))
+    size = ctypes.c_size_t(0)
+    res_ptr = nexus_lib.db_scan(db_ptr, start.encode('utf-8'), end.encode('utf-8'), limit, ctypes.byref(size))
+    if not res_ptr:
+        raise HTTPException(status_code=500, detail="The scan met a damaged block")
+
+    parts = ctypes.string_at(res_ptr, size.value).split(b'\0')[:-1]
+    nexus_lib.db_free_string(res_ptr)
+    items = [{"key": parts[i].decode('utf-8'), "value": parts[i + 1].decode('utf-8')}
+             for i in range(0, len(parts), 2)]
+    return {"items": items, "next": items[-1]["key"] + "\0" if len(items) == limit else None}
 
 @app.get("/api/metrics")
 def get_metrics():

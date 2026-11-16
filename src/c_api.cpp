@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <string>
 
 // Prevents C++ name mangling so Python ctypes can locate these exact function signatures
 extern "C" {
@@ -34,6 +35,29 @@ const char* db_get(NexusDB* db, const char* key) {
         return res;
     }
     return nullptr;
+}
+
+// Up to `limit` live keys with start <= key < end, in key order; an empty end
+// means no upper bound. The result is key, NUL, value, NUL, repeated, with its
+// total length in *out_len, and is released with db_free_string. Null if the
+// scan met a damaged block.
+const char* db_scan(NexusDB* db, const char* start, const char* end, int limit, size_t* out_len) {
+    std::string packed;
+    try {
+        for (const auto& [key, value] : db->scan(start, end, limit < 0 ? NexusDB::NO_LIMIT : static_cast<size_t>(limit))) {
+            packed.append(key).push_back('\0');
+            packed.append(value).push_back('\0');
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[NexusDB] %s\n", e.what());
+        *out_len = 0;
+        return nullptr;
+    }
+    char* res = new char[packed.size() + 1];
+    std::memcpy(res, packed.data(), packed.size());
+    res[packed.size()] = '\0';
+    *out_len = packed.size();
+    return res;
 }
 
 void db_free_string(const char* str) {

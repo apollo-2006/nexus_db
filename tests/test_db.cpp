@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <string>
 #include <thread>
@@ -345,6 +346,141 @@ int main() {
         NexusDB db(dir);
         check(db.wal_records_replayed() == 0 && fs::file_size(dir + "/wal_0.log") == 0,
               "a corrupt length is not allocated; the log is truncated to its last good record");
+    }
+
+    {
+        // Keys spread over the memtable and several levels, with overwrites and
+        // deletes on top, so a scan has to merge all of them to be right.
+        auto dir = fresh("scan");
+        NexusDB::Options opts;
+        opts.background = false;
+        opts.memtable_limit = 2048;
+        opts.base_level_bytes = 8192;
+        opts.target_file_bytes = 4096;
+        NexusDB db(dir, opts);
+
+        const auto key = [](int i) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "k%04d", i);
+            return std::string(buf);
+        };
+        for (int i = 0; i < 1000; i++) db.put(key(i), "old");
+        for (int i = 0; i < 1000; i += 2) db.put(key(i), "new");
+        for (int i = 3; i < 1000; i += 10) db.remove(key(i));
+        check(db.level_count() > 1 && db.memtable_bytes() > 0, "the keys are spread over levels and the memtable");
+
+        const auto all = db.scan("");
+        bool right = all.size() == 900;
+        for (size_t n = 0; n < all.size() && right; n++) {
+            const int i = std::stoi(all[n].first.substr(1));
+            right = i % 10 != 3 && all[n].second == (i % 2 == 0 ? "new" : "old") &&
+                    (n == 0 || all[n - 1].first < all[n].first);
+        }
+        check(right, "a scan returns every live key once, in order, with its newest value");
+
+        const auto part = db.scan(key(100), key(200));
+        check(part.size() == 90 && part.front().first == key(100) && part.back().first == key(199),
+              "a range includes its start and stops before its end");
+
+        const auto page = db.scan(key(100), "", 5);
+        check(page.size() == 5 && page[3].first == key(104) && page[4].first == key(105),
+              "a limit counts live keys, so a deleted one does not use up a place");
+
+        check(db.scan(key(500), key(500)).empty() && db.scan("zzz").empty() && db.scan("", "a").empty(),
+              "an empty range, and one outside every key, return nothing");
+    }
+
+    {
+        // Random writes and deletes checked against a std::map that is given
+        // the same ones, while flushes and compactions run underneath.
+        auto dir = fresh("scan_model");
+        NexusDB::Options opts;
+        opts.memtable_limit = 4096;
+        opts.base_level_bytes = 16 * 1024;
+        opts.target_file_bytes = 8192;
+
+        std::map<std::string, std::string> model;
+        std::mt19937 rng(7);
+        const auto matches = [&](NexusDB& db, const std::string& start, const std::string& end, size_t limit) {
+            std::vector<std::pair<std::string, std::string>> expect;
+            for (auto it = model.lower_bound(start); it != model.end() && expect.size() < limit; ++it) {
+                if (!end.empty() && it->first >= end) break;
+                expect.emplace_back(*it);
+            }
+            return db.scan(start, end, limit) == expect;
+        };
+
+        bool agree = true;
+        {
+            NexusDB db(dir, opts);
+            for (int op = 0; op < 30000; op++) {
+                const std::string k = "key" + std::to_string(rng() % 3000);
+                if (rng() % 4 == 0) {
+                    db.remove(k);
+                    model.erase(k);
+                } else {
+                    const std::string v = "v" + std::to_string(op);
+                    db.put(k, v);
+                    model[k] = v;
+                }
+                if (op % 500 == 499) {
+                    const std::string a = "key" + std::to_string(rng() % 3000);
+                    const std::string b = "key" + std::to_string(rng() % 3000);
+                    agree &= matches(db, a, "", 1 + rng() % 40);
+                    agree &= matches(db, std::min(a, b), std::max(a, b), NexusDB::NO_LIMIT);
+                }
+            }
+            agree &= matches(db, "", "", NexusDB::NO_LIMIT);
+            check(db.compaction_count() > 0 && agree, "scans agree with a std::map through 30,000 random writes and deletes");
+        }
+        NexusDB db(dir, opts);
+        check(matches(db, "", "", NexusDB::NO_LIMIT), "and still agree after a reopen");
+    }
+
+    {
+        // A scan is one moment of the database. Every key here exists before the
+        // scans start and is only ever rewritten with the same value, so a page
+        // of 50 from any key has to be exactly the next 50 keys: one missing or
+        // repeated means the scan saw a flush or a compaction half done.
+        auto dir = fresh("scan_threads");
+        NexusDB::Options opts;
+        opts.memtable_limit = 16 * 1024;
+        opts.base_level_bytes = 64 * 1024;
+        opts.target_file_bytes = 32 * 1024;
+        NexusDB db(dir, opts);
+
+        const int keys = 2000;
+        const std::string value(40, 's');
+        const auto key = [](int i) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "key%05d", i);
+            return std::string(buf);
+        };
+        for (int i = 0; i < keys; i++) db.put(key(i), value);
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> wrong{0}, scans{0};
+        std::vector<std::thread> scanners;
+        for (int t = 0; t < 3; t++) {
+            scanners.emplace_back([&, t] {
+                std::mt19937 rng(static_cast<unsigned>(t) + 11);
+                while (!stop) {
+                    const int from = static_cast<int>(rng() % (keys - 50));
+                    const auto page = db.scan(key(from), "", 50);
+                    bool ok = page.size() == 50;
+                    for (int n = 0; n < 50 && ok; n++) ok = page[n].first == key(from + n) && page[n].second == value;
+                    if (!ok) wrong++;
+                    scans++;
+                }
+            });
+        }
+        for (int round = 0; round < 4; round++)
+            for (int i = 0; i < keys; i++) db.put(key(i), value);
+        stop = true;
+        for (auto& scanner : scanners) scanner.join();
+
+        check(wrong.load() == 0 && scans.load() > 0 && db.compaction_count() > 0,
+              "scans see one consistent moment while a writer and the compactor work underneath them");
     }
 
     {

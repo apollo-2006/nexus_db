@@ -205,26 +205,66 @@ public:
         return std::nullopt;
     }
 
-    // Every record in key order. For compaction, and for tests. Throws
-    // Corruption rather than returning part of a file: a merge that quietly lost
-    // a block would then delete the only good copy of everything around it.
-    std::vector<Record> read_all() const {
-        std::vector<Record> records;
-        if (!ok_) return records;
+    // Walks the file in key order, one block in memory at a time. Each block is
+    // checked as it is read, so this throws Corruption when it reaches a damaged
+    // one. The reader has to outlive the iterator.
+    class Iterator {
+    public:
+        explicit Iterator(const SSTableReader& reader) : reader_(&reader), in_(reader.path_, std::ios::binary) {}
 
-        std::ifstream in(path_, std::ios::binary);
-        records.reserve(static_cast<size_t>(count_));
-        std::string bytes;
-        for (size_t block = 0; block < index_.size(); block++) {
-            read_block(in, block, bytes);
-            ByteReader reader(bytes);
-            while (reader.left() > 0) {
+        void seek_to_first() { load(0); }
+
+        // Positions at the first record whose key is not below `key`.
+        void seek(const std::string& key) {
+            const auto& index = reader_->index_;
+            auto it = std::upper_bound(index.begin(), index.end(), key,
+                                       [](const std::string& k, const IndexEntry& entry) { return k < entry.key; });
+            // The block before the first one that starts above the key. If the
+            // key is past everything in it, stepping rolls into the next block,
+            // which starts above the key.
+            load(it == index.begin() ? 0 : static_cast<size_t>(it - index.begin()) - 1);
+            while (valid() && records_[pos_].key < key) next();
+        }
+
+        bool valid() const { return pos_ < records_.size(); }
+        const Record& record() const { return records_[pos_]; }
+
+        void next() {
+            if (++pos_ >= records_.size()) load(block_ + 1);
+        }
+
+    private:
+        void load(size_t block) {
+            records_.clear();
+            pos_ = 0;
+            block_ = block;
+            if (!reader_->ok_ || block >= reader_->index_.size()) return;
+
+            reader_->read_block(in_, block, bytes_);
+            ByteReader in(bytes_);
+            while (in.left() > 0) {
                 Record r;
-                if (!read_record(reader, r)) throw malformed(block);
-                records.push_back(std::move(r));
+                if (!read_record(in, r)) throw reader_->malformed(block);
+                records_.push_back(std::move(r));
             }
         }
-        if (records.size() != count_) {
+
+        const SSTableReader* reader_;
+        std::ifstream in_;
+        std::string bytes_;
+        std::vector<Record> records_;
+        size_t pos_ = 0;
+        size_t block_ = 0;
+    };
+
+    // Every record in key order, for tests. Throws Corruption rather than
+    // returning part of a file.
+    std::vector<Record> read_all() const {
+        std::vector<Record> records;
+        records.reserve(static_cast<size_t>(count_));
+        Iterator it(*this);
+        for (it.seek_to_first(); it.valid(); it.next()) records.push_back(it.record());
+        if (ok_ && records.size() != count_) {
             throw Corruption(path_ + " holds " + std::to_string(records.size()) + " records but its header says " +
                              std::to_string(count_));
         }

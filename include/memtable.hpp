@@ -113,6 +113,25 @@ public:
         return result;
     }
 
+    // The entries with start <= key < end, in key order, for a scan. An empty
+    // `end` means no upper bound. Stops once it has `max_live` entries that are
+    // not deletions: this is the newest data there is, so every one of those
+    // will be in the scan's result, and the scan cannot need anything past them.
+    std::vector<Record> range(const std::string& start, const std::string& end, size_t max_live) const {
+        std::vector<Record> result;
+        Node* curr = head;
+        for (int i = current_level - 1; i >= 0; i--) {
+            while (curr->forward[i] != nullptr && curr->forward[i]->key < start) curr = curr->forward[i];
+        }
+        size_t live = 0;
+        for (curr = curr->forward[0]; curr != nullptr && live < max_live; curr = curr->forward[0]) {
+            if (!end.empty() && curr->key >= end) break;
+            result.push_back(Record{curr->key, curr->value, curr->tombstone});
+            if (!curr->tombstone) live++;
+        }
+        return result;
+    }
+
     size_t byte_size() const { return current_byte_size; }
     size_t size() const { return entry_count; }
 };

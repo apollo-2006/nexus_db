@@ -7,6 +7,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "memtable.hpp"
@@ -65,6 +66,13 @@ public:
     // rather than answering from whatever older file happens to be below it.
     std::optional<std::string> get(const std::string& key);
     void remove(const std::string& key);
+
+    // The live keys with start <= key < end, in key order, at most `limit` of
+    // them. An empty `end` means no upper bound. The result is one moment of the
+    // database: writes that land while the scan is reading files are not in it.
+    static constexpr size_t NO_LIMIT = static_cast<size_t>(-1);
+    std::vector<std::pair<std::string, std::string>> scan(const std::string& start, const std::string& end = "",
+                                                          size_t limit = NO_LIMIT);
 
     // Where a read was answered from, for the dashboard and the web demo.
     // source is -1 for a memtable, -2 for a miss, and otherwise counts the files

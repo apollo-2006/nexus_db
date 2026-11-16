@@ -10,6 +10,7 @@
 #include "../include/crc32c.hpp"
 #include "../include/durable.hpp"
 #include "../include/encoding.hpp"
+#include "../include/merge.hpp"
 
 namespace fs = std::filesystem;
 
@@ -40,6 +41,60 @@ bool ranges_overlap(const std::string& a_lo, const std::string& a_hi, const std:
                     const std::string& b_hi) {
     return !(a_hi < b_lo || b_hi < a_lo);
 }
+
+// One file as a sorted run. Holding the pointer is what keeps the file on disk
+// while this is inside it: a compaction may retire it at any moment.
+class FileSource : public RecordSource {
+public:
+    explicit FileSource(SSTableFilePtr file, const std::string* from = nullptr)
+        : file_(std::move(file)), it_(file_->reader) {
+        if (from) {
+            it_.seek(*from);
+        } else {
+            it_.seek_to_first();
+        }
+    }
+    bool valid() const override { return it_.valid(); }
+    const Record& head() const override { return it_.record(); }
+    void next() override { it_.next(); }
+
+private:
+    SSTableFilePtr file_;
+    SSTableReader::Iterator it_;
+};
+
+// A level below 0 as one sorted run. Its files are disjoint and in key order,
+// so they are read one after another and only one is open at a time.
+class LevelSource : public RecordSource {
+public:
+    LevelSource(std::vector<SSTableFilePtr> files, const std::string& from) : files_(std::move(files)) {
+        open(&from);
+    }
+    bool valid() const override { return current_ && current_->valid(); }
+    const Record& head() const override { return current_->head(); }
+    void next() override {
+        current_->next();
+        if (!current_->valid()) {
+            index_++;
+            open(nullptr);
+        }
+    }
+
+private:
+    void open(const std::string* from) {
+        current_.reset();
+        while (index_ < files_.size()) {
+            current_ = std::make_unique<FileSource>(files_[index_], from);
+            if (current_->valid()) return;
+            index_++;
+        }
+        current_.reset();
+    }
+
+    std::vector<SSTableFilePtr> files_;
+    size_t index_ = 0;
+    std::unique_ptr<FileSource> current_;
+};
 
 }  // namespace
 
@@ -444,6 +499,58 @@ NexusDB::ReadTrace NexusDB::get_traced(const std::string& key) {
     return trace;
 }
 
+std::vector<std::pair<std::string, std::string>> NexusDB::scan(const std::string& start, const std::string& end,
+                                                               size_t limit) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (limit == 0 || (!end.empty() && end <= start)) return out;
+
+    const auto in_range = [&](const SSTableFilePtr& file) {
+        if (file->reader.record_count() == 0 || file->reader.max_key() < start) return false;
+        return end.empty() || file->reader.min_key() < end;
+    };
+
+    // Newest first, which is the order the merge breaks ties in.
+    std::vector<std::unique_ptr<RecordSource>> sources;
+    std::vector<SSTableFilePtr> level0;
+    std::vector<std::vector<SSTableFilePtr>> deeper;
+    {
+        // Everything the scan will read is pinned under one hold of the lock:
+        // the memtables' part of the range is copied out and the files are
+        // referenced. That is what makes the result a single moment. A flush
+        // that finishes a second later moves records from a memtable into a
+        // file, and a scan that looked at the two at different times could see
+        // those records twice or not at all.
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        sources.push_back(std::make_unique<VectorSource>(active_->range(start, end, limit)));
+        // The memtable being flushed is not the newest data, so a deletion in
+        // the active one can hide its entries and the limit cannot bound it.
+        if (immutable_) sources.push_back(std::make_unique<VectorSource>(immutable_->range(start, end, NO_LIMIT)));
+
+        for (auto it = levels_[0].rbegin(); it != levels_[0].rend(); ++it)
+            if (in_range(*it)) level0.push_back(*it);
+        for (size_t level = 1; level < levels_.size(); level++) {
+            std::vector<SSTableFilePtr> files;
+            for (const auto& file : levels_[level])
+                if (in_range(file)) files.push_back(file);
+            if (!files.empty()) deeper.push_back(std::move(files));
+        }
+    }
+
+    // Opening and seeking is file I/O, so it happens with the lock released.
+    for (auto& file : level0) sources.push_back(std::make_unique<FileSource>(std::move(file), &start));
+    for (auto& files : deeper) sources.push_back(std::make_unique<LevelSource>(std::move(files), start));
+
+    for (MergeIterator merged(std::move(sources)); merged.valid() && out.size() < limit; merged.next()) {
+        const Record& r = merged.record();
+        if (!end.empty() && r.key >= end) break;
+        // The newest version of this key is a deletion, and the merge has
+        // already stepped past the older versions it covers.
+        if (r.tombstone) continue;
+        out.emplace_back(r.key, r.value);
+    }
+    return out;
+}
+
 bool NexusDB::read_memtables_locked(const std::string& key, ReadTrace& trace) const {
     // The memtables hold the newest version of anything written since the last
     // flush, so a hit there ends the search whether it is a value or a deletion.
@@ -663,27 +770,11 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
 
     lock.unlock();
 
-    // Each source is read whole. At these file sizes that is a few megabytes;
-    // an engine holding terabytes would stream them through a heap instead.
-    struct Source {
-        std::vector<Record> records;
-        size_t pos = 0;
-        bool done() const { return pos >= records.size(); }
-        const Record& head() const { return records[pos]; }
-    };
-    std::vector<Source> readers;
-    readers.reserve(sources.size());
-    std::string damage;
-    try {
-        for (const auto& file : sources) readers.push_back(Source{file->reader.read_all(), 0});
-    } catch (const Corruption& e) {
-        damage = e.what();
-    }
-
     std::vector<std::pair<uint64_t, std::string>> written;
     std::vector<Record> buffer;
     uint64_t buffer_bytes = 0;
-    bool failed = !damage.empty();
+    bool failed = false;
+    std::string damage;
 
     const auto emit = [&](bool force) {
         if (buffer.empty() || (!force && buffer_bytes < target_bytes)) return true;
@@ -699,37 +790,31 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
         return true;
     };
 
-    while (!failed) {
-        const std::string* lowest = nullptr;
-        for (const auto& source : readers) {
-            if (source.done()) continue;
-            if (lowest == nullptr || source.head().key < *lowest) lowest = &source.head().key;
-        }
-        if (lowest == nullptr) break;
-        const std::string key = *lowest;
+    // The inputs are streamed: each holds one block in memory, and the output is
+    // buffered one file at a time. What a merge needs is therefore a block per
+    // input plus one output file, whatever the inputs add up to.
+    try {
+        std::vector<std::unique_ptr<RecordSource>> runs;
+        runs.reserve(sources.size());
+        for (const auto& file : sources) runs.push_back(std::make_unique<FileSource>(file));
 
-        // The first source holding this key is the newest, and every older copy
-        // of it is dropped: that is what reclaims the space an overwrite costs.
-        Record newest;
-        bool have = false;
-        for (auto& source : readers) {
-            if (source.done() || source.head().key != key) continue;
-            if (!have) {
-                newest = source.head();
-                have = true;
+        // The first source holding a key is the newest, and every older copy of
+        // it is dropped: that is what reclaims the space an overwrite costs.
+        for (MergeIterator merged(std::move(runs)); merged.valid(); merged.next()) {
+            const Record& newest = merged.record();
+            if (newest.tombstone && drop_tombstones) continue;
+            buffer_bytes += newest.key.size() + newest.value.size() + 9;
+            buffer.push_back(newest);
+            if (!emit(false)) {
+                failed = true;
+                break;
             }
-            source.pos++;
         }
-
-        if (newest.tombstone && drop_tombstones) continue;
-        buffer_bytes += key.size() + newest.value.size() + 9;
-        buffer.push_back(std::move(newest));
-        if (!emit(false)) {
-            failed = true;
-            break;
-        }
+        if (!failed && !emit(true)) failed = true;
+    } catch (const Corruption& e) {
+        damage = e.what();
+        failed = true;
     }
-    if (!failed && !emit(true)) failed = true;
 
     lock.lock();
 

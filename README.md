@@ -125,6 +125,17 @@ filter rules the key out is never opened. The lock is held only long enough to l
 memtables and take a reference to the files to search; opening and scanning them happens
 with no lock held, so reads scale with threads rather than queueing behind each other.
 
+**Scans**: `scan(start, end, limit)` returns the live keys in a range, in order. Every
+source is already sorted, so a scan is a merge: the memtables, each level 0 file, and each
+deeper level read as one run, since its files are disjoint. The sources are ordered newest
+first and the newest holder of a key wins, which is the rule a point read follows by
+stopping at the first file that answers. A tombstone that wins is skipped along with the
+older versions under it. What the scan will read is pinned under one hold of the lock, the
+memtables' part of the range copied and the files referenced, so the result is a single
+moment of the database even while a flush moves records from one to the other. Compaction
+is the same merge with its output written to files, so it streams too: one block per input
+in memory, however large the inputs are.
+
 **Tombstones**: A delete writes a record with the tombstone flag set rather than removing
 anything. The old value is still sitting in a file further down; the flag is what makes the
 search stop and report "not found". This is why a delete in an LSM tree *adds* data, and
@@ -134,17 +145,15 @@ why the space comes back only when compaction reaches it.
 
 Where this departs from a real storage engine:
 
-* **No range scans or iteration.** Only point `get`. The API layer keeps its own Python
-  record of written keys to fake a key browser, because the engine cannot enumerate. The
-  files are sorted and indexed, so the merging iterator this needs is the next thing to
-  build.
+* **A scan copies its part of the memtable.** That is what lets it read files without
+  holding the lock, and it is bounded by the scan's limit, but a real engine would pin a
+  sequence number and walk a lock-free skip list in place. There are no snapshots a caller
+  can hold open across calls either: each `scan` is its own moment.
 * **No group commit.** `sync_writes` pays one `fdatasync` per `put`, about 0.6 ms here,
   under the exclusive lock. A real engine batches the writers that arrive during one sync
   into the next, so a hundred of them share one trip to the device.
 * **Damage is detected, not repaired.** A file that fails its checksum stops the open or
   the read that touched it. There is no tool to salvage the blocks that are still good.
-* **Compaction reads whole files into memory.** A few megabytes at these file sizes. An
-  engine holding terabytes would stream its inputs through a heap instead.
 * **Writes serialise.** Readers no longer wait for each other or for a read that has gone
   to disk, but every `put` still takes the exclusive lock, and one worker does all the
   flushing and compacting.
@@ -163,6 +172,13 @@ itself, and the recovery paths. The crash tests fork a child that writes and the
 `_exit()`s, skipping every destructor, so the parent can only read back what the log
 preserved: unflushed puts and deletes, a crash after several flushes, a torn final record,
 writes appended after a torn tail, and a log that starts with a garbage length.
+
+The scan tests check a range against keys spread over the memtable and several levels with
+overwrites and deletes on top, then against a `std::map` given the same 30,000 random
+writes and deletes while compactions run, before and after a reopen. A third runs three
+scanning threads against a writer: every key exists throughout, so a page of 50 from any
+key must be exactly the next 50 keys, and one missing or repeated would mean a scan saw a
+flush half done.
 
 The corruption tests flip one byte in a file and check what happens next: a read that
 lands in the damaged block is refused while the block beside it still reads, a damaged
@@ -201,7 +217,7 @@ engine; the web demo replaces the HTTP hop with direct WebAssembly calls.
 
 `./nexus_db [num_writes] [reads_per_kind]` starts from an empty directory, writes
 sequential keys with ~45 byte JSON values, waits for the worker to settle, then times point
-reads. Numbers below are 1,000,000 writes and 200 reads per kind, Ryzen 9 5900XT, g++
+reads and scans. Numbers below are 1,000,000 writes and 200 reads per kind, Ryzen 9 5900XT, g++
 `-O3`, data directory on tmpfs:
 
 | | |
@@ -214,6 +230,8 @@ reads. Numbers below are 1,000,000 writes and 200 reads per kind, Ryzen 9 5900XT
 | read, oldest key | p50 **4.8 µs** |
 | read, missing key, sorts outside every file | p50 **0.1 µs** |
 | read, missing key, sorts inside the data | p50 **0.3 µs**, p99 0.7 µs |
+| scan, 100 keys from a random key | p50 **38.8 µs**, p99 57.7 µs |
+| scan, every key | 226 ms, **4.4M keys/s** |
 
 Reads scale with threads, because a read holds the lock only while it looks at the
 memtables and takes references to the files it will search:
@@ -275,3 +293,11 @@ where every SSTable and manifest is now synced before the log that covered it is
 parsing saved. With `sync_writes` on, each `put` waits for its own `fdatasync`: p50
 619 µs, p99 about 950 µs, roughly 1,600 writes a second. That gap is what group commit
 exists to close.
+
+**Streaming compaction.** A merge used to read each of its inputs whole before writing
+anything. It now pulls them through the same merging iterator a scan uses. 1,000,000
+random-order writes of 200 byte values, 205 compactions, peak memory of the process:
+
+| | before | after |
+|---|---|---|
+| peak RSS | 45.6 MB | 14.1 MB |
