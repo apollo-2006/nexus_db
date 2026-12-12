@@ -67,6 +67,12 @@ public:
     std::optional<std::string> get(const std::string& key);
     void remove(const std::string& key);
 
+    // Applies every write in the batch or none of them, to readers and across a
+    // crash alike. With `sync` it returns only once the batch, and every write
+    // made before it, is on the device; without, it is ordered behind them but
+    // may be lost with the last few seconds in a power cut.
+    void write_batch(const std::vector<Record>& batch, bool sync = false);
+
     // The live keys with start <= key < end, in key order, at most `limit` of
     // them. An empty `end` means no upper bound. The result is one moment of the
     // database: writes that land while the scan is reading files are not in it.
@@ -169,6 +175,7 @@ private:
     std::unique_ptr<MemTable> active_;
     std::unique_ptr<MemTable> immutable_;   // handed to the flusher, still readable
     std::unique_ptr<WriteAheadLog> wal_;
+    std::unique_ptr<WriteAheadLog> immutable_wal_;  // the log behind immutable_, until its flush lands
     uint64_t wal_seq_ = 0;
     uint64_t immutable_wal_seq_ = 0;
 

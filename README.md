@@ -70,6 +70,19 @@ cut. With `Options::sync_writes` the append is followed by `fdatasync` and `put`
 only once the device has it. Logs are numbered, one per memtable, and a log is deleted
 only once the file holding its records is synced and named by a synced manifest.
 
+**Batches**: `write_batch` puts several writes in one log record under one checksum, so
+replay applies all of them or none, and readers never see half. It takes its own `sync`
+flag, which promises more than the batch: everything written before it is down too,
+including what is still in the previous log waiting on a flush. That lets a caller sync
+only the writes that matter and still know what a crash leaves is a prefix of what it
+wrote. [nexus_cluster](https://github.com/apollo-2006/nexus_cluster) keeps its Raft log and
+its key-value store in one database on the strength of it.
+
+**Failed appends**: A disk that fills up can take half a record. The half is cut off again
+before the error is returned, or it would sit in front of every later append. A failed
+sync is final for that log: the kernel may drop the pages and report the next sync as a
+success, so nothing more is accepted into it.
+
 **Recovery**: Opening a database replays every log it finds, oldest first, into a fresh
 MemTable, so a crash between flushes loses nothing that reached one. A crash in the middle of an append
 leaves a partial record at the end of the file; replay stops at the first record that is
@@ -172,6 +185,12 @@ itself, and the recovery paths. The crash tests fork a child that writes and the
 `_exit()`s, skipping every destructor, so the parent can only read back what the log
 preserved: unflushed puts and deletes, a crash after several flushes, a torn final record,
 writes appended after a torn tail, and a log that starts with a garbage length.
+
+One test sends `SIGKILL` to a writer 25 times at random moments, on one directory with a
+memtable small enough that kills land in flushes and compactions, and checks that every
+batch that had returned is there and that none is there by half. Another cuts a log at
+every byte of a batch. A third hits a file size limit halfway through a record and carries
+on writing.
 
 The scan tests check a range against keys spread over the memtable and several levels with
 overwrites and deletes on top, then against a `std::map` given the same 30,000 random
