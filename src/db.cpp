@@ -309,7 +309,8 @@ size_t NexusDB::replay_wals() {
 
         const bool framed = bytes.size() >= wal::HEADER_BYTES &&
                             std::memcmp(bytes.data(), wal::MAGIC, sizeof(wal::MAGIC)) == 0 &&
-                            static_cast<uint8_t>(bytes[sizeof(wal::MAGIC)]) == wal::VERSION;
+                            static_cast<uint8_t>(bytes[sizeof(wal::MAGIC)]) >= wal::OLDEST_VERSION &&
+                            static_cast<uint8_t>(bytes[sizeof(wal::MAGIC)]) <= wal::VERSION;
         if (framed) {
             ByteReader in(bytes.data() + wal::HEADER_BYTES, bytes.size() - wal::HEADER_BYTES);
             good_end = wal::HEADER_BYTES;
@@ -322,10 +323,13 @@ size_t NexusDB::replay_wals() {
                 // after it can be trusted to be in order, so nothing after it is
                 // applied.
                 if (crc32c(payload.data(), payload.size()) != crc) break;
+                // Parse the whole batch before applying any of it.
                 ByteReader body(payload.data(), payload.size());
+                std::vector<Record> batch;
                 Record r;
-                if (!read_record(body, r) || body.left() != 0) break;
-                apply(r);
+                while (body.left() > 0 && read_record(body, r)) batch.push_back(r);
+                if (batch.empty() || body.left() != 0) break;
+                for (const Record& one : batch) apply(one);
                 good_end = bytes.size() - in.left();
             }
         } else {
@@ -346,6 +350,9 @@ size_t NexusDB::replay_wals() {
                       << fs::path(path).filename().string() << " that are not whole, checksummed records\n";
             fs::resize_file(path, static_cast<std::uintmax_t>(good_end));
         }
+        // The process that wrote this may have died before syncing it. A synced
+        // write made from here on promises everything before it, this included.
+        sync_file(path);
         wal_seq_ = std::max(wal_seq_, seq + 1);
     }
 
@@ -428,6 +435,24 @@ void NexusDB::write(const std::string& key, const std::string& value, bool tombs
     if (active_->byte_size() >= options_.memtable_limit) rotate_memtable_locked(lock);
 }
 
+void NexusDB::write_batch(const std::vector<Record>& batch, bool sync) {
+    if (batch.empty() && !sync) return;
+    std::unique_lock<std::shared_mutex> lock(mu_);
+
+    // A synced write promises that everything before it is down too. Some of that
+    // may be in the previous log, waiting on a flush that has not finished.
+    if (sync && immutable_wal_) immutable_wal_->sync();
+
+    if (batch.empty()) {
+        wal_->sync();
+        return;
+    }
+    wal_->append_batch(batch, sync);
+    for (const Record& r : batch) active_->put(r.key, r.value, r.tombstone);
+
+    if (active_->byte_size() >= options_.memtable_limit) rotate_memtable_locked(lock);
+}
+
 void NexusDB::rotate_memtable_locked(std::unique_lock<std::shared_mutex>& lock) {
     if (options_.background) {
         // One memtable may be waiting to be flushed. A second would mean writes
@@ -444,6 +469,7 @@ void NexusDB::rotate_memtable_locked(std::unique_lock<std::shared_mutex>& lock) 
     // Writes from here on go to a new log, so the old one can be deleted whole
     // once its records are in a file.
     wal_seq_++;
+    immutable_wal_ = std::move(wal_);
     wal_ = std::make_unique<WriteAheadLog>(wal_path(wal_seq_), options_.sync_writes);
 
     if (options_.background) {
@@ -649,6 +675,7 @@ void NexusDB::flush_immutable_locked(std::unique_lock<std::shared_mutex>& lock) 
         std::error_code ec;
         fs::remove(wal_path(s), ec);
     }
+    immutable_wal_.reset();
 
     std::cout << "[NexusDB] Flushed MemTable to disk: " << path << "\n";
     idle_cv_.notify_all();

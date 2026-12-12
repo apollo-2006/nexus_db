@@ -3,10 +3,12 @@
 // The crash tests fork: the child writes and then _exit()s, which skips every
 // destructor, so nothing flushes the memtable on the way out. Whatever the parent
 // can read back afterwards survived only because it was in the write-ahead log.
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -594,6 +596,130 @@ int main() {
         NexusDB db(dir, options);
         check(db.get("k19") == std::optional<std::string>("v19") && !db.get("k3").has_value(),
               "writes with sync_writes on read back after a reopen");
+    }
+
+    {
+        // Cut a log at every byte of a batch. Replay must give back the write
+        // before it and then all of the batch or none of it.
+        auto dir = fresh("batch");
+        std::fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            std::freopen("/dev/null", "w", stdout);
+            auto* db = new NexusDB(dir);
+            db->put("a", "old");
+            db->write_batch({{"a", "new", false}, {"b", "1", false}, {"c", "2", false}, {"a2", "", true}}, true);
+            _exit(0);
+        }
+        int status;
+        waitpid(pid, &status, 0);
+        const fs::path log = wal_files(dir).back();
+        std::ifstream in(log, std::ios::binary);
+        const std::string whole((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+
+        bool atomic = true;
+        int with = 0, without = 0;
+        const size_t first_end = wal::HEADER_BYTES + 8 + 1 + 4 + 1 + 4 + 3;
+        for (size_t cut = first_end; cut <= whole.size(); cut++) {
+            const auto copy = fresh("batch_cut");
+            fs::create_directories(copy);
+            std::ofstream(copy + "/wal_0.log", std::ios::binary) << whole.substr(0, cut);
+            NexusDB db(copy);
+            const auto a = db.get("a"), b = db.get("b"), c = db.get("c");
+            const bool all = a == "new" && b == "1" && c == "2";
+            const bool none = a == "old" && !b && !c;
+            atomic &= all || none;
+            (all ? with : without)++;
+        }
+        check(atomic && with == 1 && without == static_cast<int>(whole.size() - first_end),
+              "a batch cut short at any byte is not replayed at all");
+
+        std::string v2 = whole.substr(0, first_end);
+        v2[sizeof(wal::MAGIC)] = 2;
+        const auto old = fresh("wal_v2");
+        fs::create_directories(old);
+        std::ofstream(old + "/wal_0.log", std::ios::binary) << v2;
+        NexusDB db(old);
+        check(db.get("a") == std::optional<std::string>("old"), "a log from before batches still replays");
+    }
+
+    {
+        // A full disk takes part of a record and refuses the rest. The write must
+        // fail, and the ones after it must not end up behind the torn half.
+        auto dir = fresh("full");
+        std::fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            std::freopen("/dev/null", "w", stdout);
+            std::signal(SIGXFSZ, SIG_IGN);
+            auto* db = new NexusDB(dir);
+            db->put("before", "1");
+            const rlim_t size = static_cast<rlim_t>(wal_bytes(dir));
+            rlimit lim{size + 20, RLIM_INFINITY};
+            setrlimit(RLIMIT_FSIZE, &lim);
+            bool refused = false;
+            try {
+                db->put("during", std::string(100, 'x'));
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            lim.rlim_cur = RLIM_INFINITY;
+            setrlimit(RLIMIT_FSIZE, &lim);
+            db->put("after", "2");
+            _exit(refused ? 0 : 1);
+        }
+        int status;
+        waitpid(pid, &status, 0);
+        NexusDB db(dir);
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && !db.get("during"),
+              "a write the disk cut short is refused and does not come back");
+        check(db.get("before") == std::optional<std::string>("1") && db.get("after") == std::optional<std::string>("2"),
+              "and the writes on either side of it survive a crash");
+    }
+
+    {
+        // SIGKILL at a random moment, over and over on one directory. The child
+        // reports each batch after it returns; whatever it reported must be there.
+        auto dir = fresh("kill");
+        std::mt19937 rng(7);
+        bool kept = true, paired = true;
+        int acked = -1;
+        for (int round = 0; round < 25; round++) {
+            int fds[2];
+            if (pipe(fds) != 0) return 1;
+            std::fflush(stdout);
+            pid_t pid = fork();
+            if (pid == 0) {
+                std::freopen("/dev/null", "w", stdout);
+                NexusDB db(dir, 4096);  // small, so kills land in flushes and compactions too
+                for (int i = acked + 1;; i++) {
+                    const std::string v = std::to_string(i);
+                    db.write_batch({{"left", v, false}, {"right", v, false}, {"n" + v, v, false}}, i % 4 == 0);
+                    if (write(fds[1], &i, sizeof i) != sizeof i) _exit(0);
+                }
+            }
+            close(fds[1]);
+            std::thread killer([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15 + rng() % 60));
+                kill(pid, SIGKILL);
+            });
+            int i;
+            while (read(fds[0], &i, sizeof i) == sizeof i) acked = i;
+            killer.join();
+            close(fds[0]);
+            int status;
+            waitpid(pid, &status, 0);
+
+            NexusDB db(dir, 4096);
+            const auto left = db.get("left"), right = db.get("right");
+            paired &= left == right;
+            if (acked >= 0) kept &= left.has_value() && std::stoi(*left) >= acked;
+            for (int k = 0; k <= acked; k++) kept &= db.get("n" + std::to_string(k)) == std::to_string(k);
+            if (left) acked = std::max(acked, std::stoi(*left));
+        }
+        check(kept && acked > 100, "25 kills at random moments lose no batch that had returned");
+        check(paired, "and never leave half of one");
     }
 
     // Every database above has been destroyed by now, so its final flush has run.
