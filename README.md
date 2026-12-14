@@ -68,7 +68,12 @@ framed as `[crc][length][record]` and goes down in one `write` call. By default 
 leaves it in the kernel's page cache, which survives the process crashing but not a power
 cut. With `Options::sync_writes` the append is followed by `fdatasync` and `put` returns
 only once the device has it. Logs are numbered, one per memtable, and a log is deleted
-only once the file holding its records is synced and named by a synced manifest.
+only once the file holding its records is synced and named by a synced manifest. If that
+manifest cannot be written the log stays, the flush is tried again, and the same goes for
+the files a compaction has merged. A log is also synced before the next one is started,
+because the kernel may write two files back in either order and a power cut in between
+would leave the newer writes without the older ones. Over 1M writes on NVMe that sync
+costs about 6%.
 
 **Batches**: `write_batch` puts several writes in one log record under one checksum, so
 replay applies all of them or none, and readers never see half. It takes its own `sync`
@@ -83,13 +88,18 @@ before the error is returned, or it would sit in front of every later append. A 
 sync is final for that log: the kernel may drop the pages and report the next sync as a
 success, so nothing more is accepted into it.
 
+**One opener at a time**: An open database holds a lock on its `LOCK` file, and a second
+open of the same directory fails. The kernel lets go of it when the process ends, so a
+crash leaves nothing to clean up.
+
 **Recovery**: Opening a database replays every log it finds, oldest first, into a fresh
 MemTable, so a crash between flushes loses nothing that reached one. A crash in the middle of an append
 leaves a partial record at the end of the file; replay stops at the first record that is
 short or fails its checksum and truncates the rest, because a torn tail left in place
 would sit in front of every record appended after it, where the next replay could never
 reach them. Lengths are bounded by the bytes actually left in the file, so a corrupt
-length is never allocated.
+length is never allocated. Only the newest log can be torn by a crash. An older one that is
+cut short has been damaged, and the open stops rather than replay the logs after the gap.
 
 **SSTables**: A full MemTable is handed to a worker thread, which writes it to an
 immutable `data_N.sst` in one sequential pass while the writer carries on against a fresh
@@ -190,7 +200,9 @@ One test sends `SIGKILL` to a writer 25 times at random moments, on one director
 memtable small enough that kills land in flushes and compactions, and checks that every
 batch that had returned is there and that none is there by half. Another cuts a log at
 every byte of a batch. A third hits a file size limit halfway through a record and carries
-on writing.
+on writing. A power cut is simulated by cutting every log but the newest back to its last
+`fdatasync`, and others leave the manifest impossible to replace, the next log impossible to
+create, and a single `fsync` failing.
 
 The scan tests check a range against keys spread over the memtable and several levels with
 overwrites and deletes on top, then against a `std::map` given the same 30,000 random
