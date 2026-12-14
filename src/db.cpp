@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <utility>
 
 #include "../include/crc32c.hpp"
 #include "../include/durable.hpp"
@@ -118,6 +119,7 @@ NexusDB::NexusDB(const std::string& directory, Options options) : options_(optio
 void NexusDB::open(const std::string& directory) {
     db_dir_ = directory;
     fs::create_directories(db_dir_);
+    dir_lock_ = std::make_unique<DirLock>(db_dir_);
     active_ = std::make_unique<MemTable>();
     levels_.resize(static_cast<size_t>(std::max(2, options_.max_levels)));
     compact_cursor_.resize(levels_.size());
@@ -149,7 +151,9 @@ NexusDB::~NexusDB() {
     // Whatever the worker did not reach. A clean close leaves nothing that only
     // a log holds, which is what the reopen tests rely on.
     if (immutable_) flush_immutable_locked(lock);
-    if (active_->byte_size() > 0) {
+    // If that flush failed, the logs still hold both memtables and the next open
+    // replays them. Flushing the newer one now would delete the older one's log.
+    if (!immutable_ && active_->byte_size() > 0) {
         immutable_ = std::move(active_);
         active_ = std::make_unique<MemTable>();
         immutable_wal_seq_ = wal_seq_;
@@ -346,13 +350,19 @@ size_t NexusDB::replay_wals() {
         // A crash during an append leaves a partial record. Cut it off, so the
         // log on disk is exactly the records that were replayed.
         if (good_end < bytes.size()) {
+            // Only the newest log can end that way: a log is synced whole before
+            // the next one is started. In an older one it is damage, and replaying
+            // the logs after it would leave a hole in the middle of the history.
+            if (seq != seqs.back()) {
+                throw Corruption(path + " is damaged and newer logs follow it; refusing to open with a hole in the history");
+            }
             std::cout << "[NexusDB] Dropping " << (bytes.size() - good_end) << " byte(s) from the end of "
                       << fs::path(path).filename().string() << " that are not whole, checksummed records\n";
             fs::resize_file(path, static_cast<std::uintmax_t>(good_end));
         }
         // The process that wrote this may have died before syncing it. A synced
         // write made from here on promises everything before it, this included.
-        sync_file(path);
+        if (!sync_file(path)) throw std::runtime_error("cannot sync " + path);
         wal_seq_ = std::max(wal_seq_, seq + 1);
     }
 
@@ -361,7 +371,7 @@ size_t NexusDB::replay_wals() {
     return records;
 }
 
-void NexusDB::write_manifest_locked() {
+bool NexusDB::write_manifest_locked() {
     const std::string path = db_dir_ + "/MANIFEST";
     const std::string tmp = path + ".tmp";
     std::string bytes(MANIFEST_MAGIC, sizeof(MANIFEST_MAGIC));
@@ -386,7 +396,7 @@ void NexusDB::write_manifest_locked() {
         out.close();
         if (!out) {
             std::cerr << "[NexusDB] Cannot write " << tmp << "\n";
-            return;
+            return false;
         }
     }
 
@@ -396,15 +406,16 @@ void NexusDB::write_manifest_locked() {
     // synced is how a manifest comes back zero bytes long.
     if (!sync_file(tmp)) {
         std::cerr << "[NexusDB] Cannot sync " << tmp << "\n";
-        return;
+        return false;
     }
     std::error_code ec;
     fs::rename(tmp, path, ec);
     if (ec) {
         std::cerr << "[NexusDB] Cannot install " << path << ": " << ec.message() << "\n";
-        return;
+        return false;
     }
     sync_parent_dir(path);
+    return true;
 }
 
 std::string NexusDB::wal_path(uint64_t seq) const {
@@ -460,17 +471,28 @@ void NexusDB::rotate_memtable_locked(std::unique_lock<std::shared_mutex>& lock) 
         // letting memory grow without a bound.
         idle_cv_.wait(lock, [&] { return immutable_ == nullptr || shutdown_; });
         if (shutdown_) return;
+    } else if (immutable_) {
+        // An earlier flush failed. Until it goes through, this memtable keeps
+        // growing: replacing the waiting one would drop records from every read.
+        flush_immutable_locked(lock);
+        if (immutable_) return;
     }
 
-    immutable_ = std::move(active_);
-    active_ = std::make_unique<MemTable>();
-    immutable_wal_seq_ = wal_seq_;
-
     // Writes from here on go to a new log, so the old one can be deleted whole
-    // once its records are in a file.
+    // once its records are in a file. The old one is synced first. The kernel
+    // writes files back in any order, so a power cut could otherwise keep writes
+    // in the new log and lose older ones from the end of this one.
+    //
+    // Both steps can fail, so they come before anything is moved: a database that
+    // could not rotate is left as it was, and the next write tries again.
+    wal_->sync();
+    auto next_memtable = std::make_unique<MemTable>();
+    auto next_wal = std::make_unique<WriteAheadLog>(wal_path(wal_seq_ + 1), options_.sync_writes);
+
+    immutable_ = std::exchange(active_, std::move(next_memtable));
+    immutable_wal_ = std::exchange(wal_, std::move(next_wal));
+    immutable_wal_seq_ = wal_seq_;
     wal_seq_++;
-    immutable_wal_ = std::move(wal_);
-    wal_ = std::make_unique<WriteAheadLog>(wal_path(wal_seq_), options_.sync_writes);
 
     if (options_.background) {
         work_cv_.notify_all();
@@ -478,7 +500,8 @@ void NexusDB::rotate_memtable_locked(std::unique_lock<std::shared_mutex>& lock) 
     }
 
     flush_immutable_locked(lock);
-    while (compaction_needed_locked()) compact_once_locked(lock);
+    while (compaction_needed_locked() && compact_once_locked(lock)) {
+    }
 }
 
 // -------------------------------------------------------------- read path
@@ -652,6 +675,19 @@ void NexusDB::flush_immutable_locked(std::unique_lock<std::shared_mutex>& lock) 
     ok = ok && reader.ok();
     lock.lock();
 
+    const uint64_t file_bytes = reader.file_bytes();
+    if (ok) {
+        levels_[0].push_back(std::make_shared<SSTableFile>(std::move(reader), 0, seq));
+        next_seq_ = seq + 1;
+        ok = write_manifest_locked();
+        if (!ok) {
+            // A file the manifest does not name is deleted at the next open, so
+            // until it is named the log is still the only copy that counts.
+            levels_[0].pop_back();
+            next_seq_ = seq;
+        }
+    }
+
     if (!ok) {
         // The memtable and its log stay exactly as they were. Dropping either
         // would lose records nothing else holds.
@@ -662,11 +698,8 @@ void NexusDB::flush_immutable_locked(std::unique_lock<std::shared_mutex>& lock) 
         return;
     }
 
-    flushed_bytes_ += reader.file_bytes();
-    levels_[0].push_back(std::make_shared<SSTableFile>(std::move(reader), 0, seq));
-    next_seq_ = seq + 1;
     immutable_.reset();
-    write_manifest_locked();
+    flushed_bytes_ += file_bytes;
     flushes_++;
 
     // The records are in a file now, so every log up to the one this memtable
@@ -730,7 +763,7 @@ bool NexusDB::compaction_needed_locked() const {
     return false;
 }
 
-void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
+bool NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
     // Which level is over its budget by the most. Level 0 is counted in files
     // rather than bytes, because what makes it expensive is that a read has to
     // consult every one of them.
@@ -750,7 +783,7 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
             }
         }
     }
-    if (from < 0 || from + 1 >= static_cast<int>(levels_.size())) return;
+    if (from < 0 || from + 1 >= static_cast<int>(levels_.size())) return false;
     const int to = from + 1;
 
     // Inputs, newest first. All of level 0, since its files overlap each other
@@ -767,7 +800,7 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
         });
         inputs.push_back(pick == files.end() ? files.front() : *pick);
     }
-    if (inputs.empty()) return;
+    if (inputs.empty()) return false;
 
     std::string lo = inputs.front()->reader.min_key();
     std::string hi = inputs.front()->reader.max_key();
@@ -797,7 +830,7 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
 
     lock.unlock();
 
-    std::vector<std::pair<uint64_t, std::string>> written;
+    std::vector<SSTableFilePtr> outputs;
     std::vector<Record> buffer;
     uint64_t buffer_bytes = 0;
     bool failed = false;
@@ -810,7 +843,12 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
             std::cerr << "[NexusDB] Compaction output " << path << " failed to write\n";
             return false;
         }
-        written.emplace_back(seq, path);
+        SSTableReader reader(path);
+        if (!reader.ok()) {
+            std::cerr << "[NexusDB] Compaction wrote " << path << " but cannot read it back\n";
+            return false;
+        }
+        outputs.push_back(std::make_shared<SSTableFile>(std::move(reader), to, seq));
         seq++;
         buffer.clear();
         buffer_bytes = 0;
@@ -845,14 +883,39 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
 
     lock.lock();
 
-    if (failed) {
-        // Leave the tree exactly as it was. The outputs are not in the manifest,
-        // so they are removed here and would be removed at the next open anyway.
-        for (const auto& [output_seq, path] : written) {
-            (void)output_seq;
-            std::error_code ec;
-            fs::remove(path, ec);
+    if (!failed) {
+        auto& upper = levels_[static_cast<size_t>(from)];
+        auto& lower = levels_[static_cast<size_t>(to)];
+        const auto upper_before = upper;
+        const auto lower_before = lower;
+
+        const auto drop = [](std::vector<SSTableFilePtr>& files, const std::vector<SSTableFilePtr>& merged) {
+            files.erase(std::remove_if(files.begin(), files.end(),
+                                       [&](const SSTableFilePtr& f) {
+                                           return std::find(merged.begin(), merged.end(), f) != merged.end();
+                                       }),
+                        files.end());
+        };
+        drop(upper, inputs);
+        drop(lower, overlap);
+        lower.insert(lower.end(), outputs.begin(), outputs.end());
+        std::sort(lower.begin(), lower.end(), [](const SSTableFilePtr& a, const SSTableFilePtr& b) {
+            return a->reader.min_key() < b->reader.min_key();
+        });
+
+        const uint64_t seq_before = std::exchange(next_seq_, seq);
+        if (!write_manifest_locked()) {
+            upper = upper_before;
+            lower = lower_before;
+            next_seq_ = seq_before;
+            failed = true;
         }
+    }
+
+    if (failed) {
+        // The tree is exactly as it was, and so is the manifest. The outputs are
+        // not in it, so they go: the next open would remove them anyway.
+        for (const auto& file : outputs) file->obsolete.store(true);
         if (!damage.empty()) {
             // A merge writes its outputs from what it read and then deletes the
             // inputs. Retrying would fail the same way, and merging what could be
@@ -861,45 +924,21 @@ void NexusDB::compact_once_locked(std::unique_lock<std::shared_mutex>& lock) {
             background_error_ = damage;
             std::cerr << "[NexusDB] Compaction stopped: " << damage << "\n";
             idle_cv_.notify_all();
-            return;
+            return false;
         }
         work_cv_.wait_for(lock, std::chrono::milliseconds(100));
-        return;
+        return false;
     }
 
-    const auto drop = [&](int level, const std::vector<SSTableFilePtr>& retire) {
-        auto& files = levels_[static_cast<size_t>(level)];
-        files.erase(std::remove_if(files.begin(), files.end(),
-                                   [&](const SSTableFilePtr& f) {
-                                       return std::find(retire.begin(), retire.end(), f) != retire.end();
-                                   }),
-                    files.end());
-        for (const auto& file : retire) file->obsolete.store(true);
-    };
-    drop(from, inputs);
-    drop(to, overlap);
-
-    for (const auto& [output_seq, path] : written) {
-        SSTableReader reader(path);
-        if (!reader.ok()) {
-            std::cerr << "[NexusDB] Compaction wrote " << path << " but cannot read it back\n";
-            continue;
-        }
-        compacted_bytes_ += reader.file_bytes();
-        levels_[static_cast<size_t>(to)].push_back(std::make_shared<SSTableFile>(std::move(reader), to, output_seq));
-    }
-    std::sort(levels_[static_cast<size_t>(to)].begin(), levels_[static_cast<size_t>(to)].end(),
-              [](const SSTableFilePtr& a, const SSTableFilePtr& b) {
-                  return a->reader.min_key() < b->reader.min_key();
-              });
-
-    next_seq_ = seq;
+    // Only now does nothing on disk name the inputs, so they can be deleted.
+    for (const auto& file : sources) file->obsolete.store(true);
+    for (const auto& file : outputs) compacted_bytes_ += file->reader.file_bytes();
     compact_cursor_[static_cast<size_t>(from)] = hi;
-    write_manifest_locked();
     compactions_++;
 
     std::cout << "[NexusDB] Compacted " << inputs.size() << " file(s) from L" << from << " and "
-              << overlap.size() << " from L" << to << " into " << written.size() << " file(s)\n";
+              << overlap.size() << " from L" << to << " into " << outputs.size() << " file(s)\n";
+    return true;
 }
 
 void NexusDB::wait_for_background() {

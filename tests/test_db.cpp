@@ -4,15 +4,19 @@
 // destructor, so nothing flushes the memtable on the way out. Whatever the parent
 // can read back afterwards survived only because it was in the write-ahead log.
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -79,6 +83,42 @@ static std::vector<fs::path> sst_files(const std::string& dir) {
         if (e.path().extension() == ".sst") paths.push_back(e.path());
     std::sort(paths.begin(), paths.end());
     return paths;
+}
+
+// Stands in for libc's fdatasync, so a test can ask how much of a log was on the
+// device at a given moment, which is all of it that a power cut has to leave.
+static std::mutex synced_mu;
+static std::map<ino_t, off_t> synced_bytes;
+
+extern "C" int fdatasync(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        std::lock_guard<std::mutex> hold(synced_mu);
+        synced_bytes[st.st_ino] = st.st_size;
+    }
+    return static_cast<int>(syscall(SYS_fdatasync, fd));
+}
+
+// And for fsync, so a test can have the next few fail. Directories are let through:
+// the engine has nothing to do about one of those failing.
+static std::atomic<int> failing_fsyncs{0};
+
+extern "C" int fsync(int fd) {
+    struct stat st;
+    if (failing_fsyncs > 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        failing_fsyncs--;
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_fsync, fd));
+}
+
+static off_t synced_size(const fs::path& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return 0;
+    std::lock_guard<std::mutex> hold(synced_mu);
+    const auto it = synced_bytes.find(st.st_ino);
+    return it == synced_bytes.end() ? 0 : it->second;
 }
 
 template <typename Fn>
@@ -720,6 +760,164 @@ int main() {
         }
         check(kept && acked > 100, "25 kills at random moments lose no batch that had returned");
         check(paired, "and never leave half of one");
+    }
+
+    {
+        // A power cut keeps what was synced and whatever else the kernel happened to
+        // have written. The worst case is taken here: the newest log whole, and every
+        // older one cut back to its last sync.
+        const auto dir = fresh("power");
+        const auto image = fresh("power_image");
+        fs::create_directories(dir + "/data_0.sst");  // a flush cannot replace this, so both logs stay
+        {
+            NexusDB db(dir, 4096);
+            int written = 0;
+            while (wal_files(dir).size() < 2) db.put("k" + std::to_string(written++), std::string(100, 'x'));
+            db.put("k" + std::to_string(written++), "in the new log");
+
+            fs::create_directories(image);
+            const auto logs = wal_files(dir);
+            for (const auto& log : logs) {
+                const fs::path copy = fs::path(image) / log.filename();
+                fs::copy_file(log, copy);
+                if (log != logs.back()) fs::resize_file(copy, static_cast<uintmax_t>(synced_size(log)));
+            }
+            NexusDB after(image);
+            bool prefix = true;
+            for (int i = 0; i < written; i++) prefix &= after.get("k" + std::to_string(i)).has_value();
+            check(logs.size() == 2 && prefix, "a power cut cannot lose the end of one log and keep the next");
+            fs::remove_all(dir + "/data_0.sst");
+        }
+
+        // Cut short anyway, an older log is damage rather than a crash.
+        const auto damaged = fresh("power_damaged");
+        fs::create_directories(damaged);
+        {
+            WriteAheadLog older(damaged + "/wal_0.log", false), newer(damaged + "/wal_1.log", false);
+            older.append("a", "1", false);
+            older.append("b", "2", false);
+            newer.append("c", "3", false);
+        }
+        fs::resize_file(damaged + "/wal_0.log", fs::file_size(damaged + "/wal_0.log") - 1);
+        check(throws_corruption([&] { NexusDB db(damaged); }),
+              "a damaged log with newer ones after it stops the open");
+    }
+
+    {
+        // The next log cannot be created. The write that needed it fails, and so do
+        // the ones after it, until it can be.
+        const auto dir = fresh("rotate");
+        const auto attempt = [](NexusDB& db, const std::string& key) {
+            try {
+                db.put(key, std::string(100, 'x'));
+                return true;
+            } catch (const std::exception&) {
+                return false;
+            }
+        };
+        int written = 0;
+        bool refused_again;
+        {
+            NexusDB db(dir, 4096);
+            fs::create_directories(dir + "/wal_1.log");
+            while (attempt(db, "k" + std::to_string(written++))) {
+            }
+            refused_again = !attempt(db, "k" + std::to_string(written++));
+            fs::remove(dir + "/wal_1.log");
+            check(refused_again && attempt(db, "k" + std::to_string(written++)),
+                  "a log that cannot be created fails the write, and the next one recovers");
+        }
+        NexusDB db(dir, 4096);
+        bool all = true;
+        for (int i = 0; i < written; i++) all &= db.get("k" + std::to_string(i)).has_value();
+        check(all, "and nothing that reached the old log is lost");
+    }
+
+    for (const bool background : {true, false}) {
+        // The manifest cannot be replaced while flushes and compactions are due.
+        // Whatever it still names, and whatever no file holds yet, has to stay.
+        const auto dir = fresh("manifest_stuck");
+        const auto image = fresh("manifest_stuck_image");
+        NexusDB::Options options;
+        options.memtable_limit = 4096;
+        options.background = background;
+        const auto put = [](NexusDB& db, int i) { db.put("k" + std::to_string(i % 70), std::to_string(i) + std::string(100, 'x')); };
+        const auto newest = [](NexusDB& db, int written) {
+            for (int i = written - 70; i < written; i++)
+                if (db.get("k" + std::to_string(i % 70)) != std::to_string(i) + std::string(100, 'x')) return false;
+            return true;
+        };
+        int written = 0;
+        {
+            // One flush short of a compaction.
+            NexusDB db(dir, options);
+            while (db.files_in_level(0) < options.l0_compaction_trigger - 1 || db.compaction_count() > 0) {
+                put(db, written++);
+                db.wait_for_background();
+            }
+        }
+        {
+            // Opened with a trigger of one less, so the compaction comes first.
+            options.l0_compaction_trigger--;
+            fs::create_directories(dir + "/MANIFEST.tmp");
+            NexusDB db(dir, options);
+            for (int i = 0; i < 45; i++) put(db, written++);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            fs::copy(dir, image, fs::copy_options::recursive);  // what a kill would leave
+            check(db.compaction_count() == 0 && db.flush_count() == 0 && newest(db, written),
+                  "a manifest that cannot be replaced finishes no flush or compaction");
+            fs::remove_all(dir + "/MANIFEST.tmp");
+            for (int i = 0; i < 45; i++) put(db, written++);
+            db.wait_for_background();
+            check(db.compaction_count() > 0 && newest(db, written), "and both go through once it can be");
+        }
+        fs::remove_all(image + "/MANIFEST.tmp");
+        {
+            NexusDB db(image);
+            check(newest(db, written - 45), "a kill in between loses nothing");
+        }
+        NexusDB db(dir, options);
+        check(newest(db, written), "and neither does a clean close");
+    }
+
+    {
+        // One memtable is stuck behind a failed flush and a newer one has started.
+        // Closing fails the older flush again; the newer must not go ahead of it.
+        const auto dir = fresh("close_stuck");
+        NexusDB::Options options;
+        options.memtable_limit = 4096;
+        options.background = false;
+        int written = 0;
+        {
+            NexusDB db(dir, options);
+            failing_fsyncs = 1;
+            while (failing_fsyncs > 0) db.put("k" + std::to_string(written++), std::string(100, 'x'));
+            db.put("k" + std::to_string(written++), "newer");
+            failing_fsyncs = 1;
+        }
+        const bool used = failing_fsyncs == 0;
+        NexusDB db(dir, options);
+        bool all = true;
+        for (int i = 0; i < written; i++) all &= db.get("k" + std::to_string(i)).has_value();
+        check(used && all, "closing with a flush stuck keeps the log it was for");
+    }
+
+    {
+        const auto dir = fresh("locked");
+        bool refused = false;
+        {
+            NexusDB first(dir);
+            first.put("a", "1");
+            try {
+                NexusDB second(dir);
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            first.write_batch({{"b", "2", false}}, true);
+        }
+        NexusDB again(dir);
+        check(refused && again.get("a") == std::optional<std::string>("1") && again.get("b") == std::optional<std::string>("2"),
+              "a directory opens once at a time, and again once it is closed");
     }
 
     // Every database above has been destroyed by now, so its final flush has run.

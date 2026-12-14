@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "dir_lock.hpp"
 #include "memtable.hpp"
 #include "sstable.hpp"
 #include "wal.hpp"
@@ -70,7 +71,8 @@ public:
     // Applies every write in the batch or none of them, to readers and across a
     // crash alike. With `sync` it returns only once the batch, and every write
     // made before it, is on the device; without, it is ordered behind them but
-    // may be lost with the last few seconds in a power cut.
+    // may be lost with the last few seconds in a power cut. If it throws, the
+    // batch may or may not have been applied, but never by half.
     void write_batch(const std::vector<Record>& batch, bool sync = false);
 
     // The live keys with start <= key < end, in key order, at most `limit` of
@@ -140,7 +142,9 @@ private:
     void load_manifest();
     void adopt_orphan_sstables(const std::vector<uint64_t>& listed);
     size_t replay_wals();
-    void write_manifest_locked();
+    // False if the new manifest is not in place, in which case the old one still
+    // is, and nothing it names may be deleted.
+    [[nodiscard]] bool write_manifest_locked();
 
     // The write path.
     void rotate_memtable_locked(std::unique_lock<std::shared_mutex>& lock);
@@ -159,11 +163,13 @@ private:
     int deepest_level_locked() const;
     bool level_wants_compaction_locked(int level) const;
     bool compaction_needed_locked() const;
-    void compact_once_locked(std::unique_lock<std::shared_mutex>& lock);
+    // False if it could not finish, which leaves the tree as it was.
+    bool compact_once_locked(std::unique_lock<std::shared_mutex>& lock);
     uint64_t level_budget(int level) const;
 
     std::string db_dir_;
     Options options_;
+    std::unique_ptr<DirLock> dir_lock_;  // above everything that touches the directory, so released last
 
     // Readers take this shared and hold it only long enough to look at the
     // memtables and take a reference to the files they will search. Writers and

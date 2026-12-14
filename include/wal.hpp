@@ -71,13 +71,20 @@ public:
         if (fd_ < 0) throw std::runtime_error("cannot open " + filepath + ": " + std::strerror(errno));
 
         end_ = ::lseek(fd_, 0, SEEK_END);
-        if (end_ == 0) {
+        if (end_ != 0) return;
+        try {
             std::string header(wal::MAGIC, sizeof(wal::MAGIC));
             append_u8(header, wal::VERSION);
             write_all(header);
             end_ = static_cast<off_t>(header.size());
             dirty_ = true;
             if (sync_) sync();
+        } catch (...) {
+            // Nothing is in it yet. Left behind, it would be a newer log than the
+            // one still being written to.
+            ::close(fd_);
+            ::unlink(filepath.c_str());
+            throw;
         }
     }
 
